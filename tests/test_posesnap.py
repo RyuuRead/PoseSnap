@@ -1522,6 +1522,147 @@ class TestMotionCleanup(unittest.TestCase):
                         self.assertEqual(kp.handle_left_type, "AUTO_CLAMPED")
                         self.assertEqual(kp.handle_right_type, "AUTO_CLAMPED")
 
+    def test_foot_ik_rest_rotation_matches_natural_orientation(self):
+        # Tilt foot_fk.R differently from foot_ik.R in rest pose to mirror real Rigify/MMR rigs.
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb = self.rig.data.edit_bones["foot_fk.R"]
+        eb.tail = eb.head + Vector((0.0, 0.08, -0.06))
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bpy.context.view_layer.update()
+
+        q_id = (0.0, 0.0, 0.0, 1.0)
+        vmd_bytes = TestVmdImport._build_vmd_bytes(
+            bone_keys=[
+                ("センター", 0, (0.0, 0.0, 0.0), q_id),
+                ("足ＩＫ.R", 0, (0.0, 1.0, 0.0), q_id),
+            ],
+            morph_keys=[],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            vmd_path = Path(tmp) / "foot_rot.vmd"
+            vmd_path.write_bytes(vmd_bytes)
+            st = set_settings(None, self.rig, "IK", "IK")
+            res = bpy.ops.posesnap.import_vmd(filepath=str(vmd_path), frame_offset=1)
+            self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        bpy.context.scene.frame_set(1)
+        bpy.context.view_layer.update()
+        q_foot = Quaternion(self.rig.pose.bones["foot_ik.R"].rotation_quaternion)
+        self.assertLess(q_foot.angle, 1e-3, f"foot_ik.R twisted unexpectedly: {math.degrees(q_foot.angle):.2f} deg")
+
+    def test_cleanup_removes_wide_pole_flip_and_small_pole_spikes(self):
+        thigh_pole = self.rig.pose.bones["thigh_ik_target.L"]
+        arm_pole = self.rig.pose.bones["upper_arm_ik_target.L"]
+
+        for frame in range(1, 41):
+            y_leg = 0.65 if 15 <= frame <= 26 else -0.35
+            x_leg = 0.07 if frame == 32 else 0.0
+            thigh_pole.location = Vector((x_leg, y_leg, 0.0))
+            compat.insert_pose_keyframes(thigh_pole, frame=frame, do_loc=True, do_rot=False)
+
+            y_arm = -0.50 if 15 <= frame <= 26 else 0.30
+            z_arm = 0.07 if frame == 32 else 0.0
+            arm_pole.location = Vector((0.0, y_arm, z_arm))
+            compat.insert_pose_keyframes(arm_pole, frame=frame, do_loc=True, do_rot=False)
+
+        st = set_settings(None, self.rig, "IK", "IK")
+        res = bpy.ops.posesnap.cleanup_motion()
+        self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        action = self.rig.animation_data.action
+        fcurves = compat.get_action_fcurves(action, getattr(self.rig.animation_data, "action_slot", None))
+
+        leg_y_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["thigh_ik_target.L"].location' and fc.array_index == 1
+        )
+        leg_x_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["thigh_ik_target.L"].location' and fc.array_index == 0
+        )
+        arm_z_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["upper_arm_ik_target.L"].location' and fc.array_index == 2
+        )
+
+        self.assertAlmostEqual(leg_y_fc.evaluate(20.0), -0.35, places=3)
+        self.assertAlmostEqual(leg_x_fc.evaluate(32.0), 0.0, places=3)
+        self.assertAlmostEqual(arm_z_fc.evaluate(32.0), 0.0, places=3)
+        self.assertNotIn(32, [int(round(kp.co.x)) for kp in leg_y_fc.keyframe_points])
+
+    def test_cleanup_deletes_spike_on_sloping_curve_and_sets_bezier_neighbors(self):
+        thigh_pole = self.rig.pose.bones["thigh_ik_target.R"]
+
+        # Smooth downward slope across frames 125..140 with a sharp 2-frame stab at 132..133.
+        for frame in range(125, 141):
+            t = (frame - 125) / 15.0
+            x_val = -1.10 if frame in (132, 133) else (-0.60 * t)
+            thigh_pole.location = Vector((x_val, -0.35, 0.0))
+            compat.insert_pose_keyframes(thigh_pole, frame=frame, do_loc=True, do_rot=False)
+
+        action = self.rig.animation_data.action
+        fcurves = compat.get_action_fcurves(action, getattr(self.rig.animation_data, "action_slot", None))
+        x_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["thigh_ik_target.R"].location' and fc.array_index == 0
+        )
+        for kp in x_fc.keyframe_points:
+            kp.interpolation = "LINEAR"
+        x_fc.update()
+
+        st = set_settings(None, self.rig, "IK", "IK")
+        res = bpy.ops.posesnap.cleanup_motion()
+        self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        frames_left = {int(round(kp.co.x)): kp for kp in x_fc.keyframe_points}
+        self.assertNotIn(132, frames_left)
+        self.assertNotIn(133, frames_left)
+        for neighbor in (131, 134):
+            self.assertIn(neighbor, frames_left)
+            self.assertEqual(frames_left[neighbor].interpolation, "BEZIER")
+            self.assertEqual(frames_left[neighbor].handle_left_type, "AUTO_CLAMPED")
+            self.assertEqual(frames_left[neighbor].handle_right_type, "AUTO_CLAMPED")
+        self.assertAlmostEqual(x_fc.evaluate(132.5), -0.30, delta=0.05)
+
+    def test_cleanup_deletes_step_undershoot_and_vertical_step_on_poles(self):
+        thigh_pole = self.rig.pose.bones["thigh_ik_target.R"]
+        arm_pole = self.rig.pose.bones["upper_arm_ik_target.L"]
+
+        # Exact screenshot pattern: +0.08 -> -0.12 (frame 132 undershoot) -> -0.02 on thigh pole,
+        # and a 1-frame +0.09 vertical step at frame 110 on arm pole.
+        for frame in range(105, 138):
+            if frame < 132:
+                x_leg = 0.08
+            elif frame == 132:
+                x_leg = -0.12
+            else:
+                x_leg = -0.02
+            thigh_pole.location = Vector((x_leg, 0.35, 0.0))
+            compat.insert_pose_keyframes(thigh_pole, frame=frame, do_loc=True, do_rot=False)
+
+            y_arm = 0.36 if frame < 110 else 0.45
+            arm_pole.location = Vector((0.0, y_arm, 0.0))
+            compat.insert_pose_keyframes(arm_pole, frame=frame, do_loc=True, do_rot=False)
+
+        st = set_settings(None, self.rig, "IK", "IK")
+        res = bpy.ops.posesnap.cleanup_motion()
+        self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        action = self.rig.animation_data.action
+        fcurves = compat.get_action_fcurves(action, getattr(self.rig.animation_data, "action_slot", None))
+        leg_x_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["thigh_ik_target.R"].location' and fc.array_index == 0
+        )
+        arm_y_fc = next(
+            fc for fc in fcurves
+            if fc.data_path == 'pose.bones["upper_arm_ik_target.L"].location' and fc.array_index == 1
+        )
+        self.assertNotIn(132, [int(round(kp.co.x)) for kp in leg_x_fc.keyframe_points])
+        self.assertGreater(leg_x_fc.evaluate(132.0), -0.05)
+        self.assertNotIn(110, [int(round(kp.co.x)) for kp in arm_y_fc.keyframe_points])
+
 
 class TestUnregister(unittest.TestCase):
     def test_unregister_register_cycle(self):

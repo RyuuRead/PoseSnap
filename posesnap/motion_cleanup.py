@@ -123,7 +123,7 @@ def _find_spike_indices(
     max_burst_keys: int = 8,
     max_burst_frames: float = 16.0,
 ) -> set[int]:
-    """Detect 1-frame and short rectangular plateau glitch spikes between smooth anchors."""
+    """Detect 1-frame and short plateau glitch spikes on both flat and sloping curves."""
     n = len(xs)
     if n < 3:
         return set()
@@ -139,16 +139,16 @@ def _find_spike_indices(
             span = xs[right] - xs[left]
             if span <= 1e-6 or span > max_burst_frames:
                 continue
-            if abs(ys[i] - ys[left]) <= cliff_tol or abs(ys[j] - ys[right]) <= cliff_tol:
-                continue
 
-            neighbor_gap = abs(ys[right] - ys[left])
+            bridge_slope = abs(ys[right] - ys[left]) / max(span, 1.0)
+            min_dev = max(cliff_tol, bridge_slope * 2.5)
+
             sign = 0
             valid = True
             for k in range(i, j + 1):
                 base_k = ys[left] + (ys[right] - ys[left]) * ((xs[k] - xs[left]) / span)
                 diff = ys[k] - base_k
-                if abs(diff) <= cliff_tol or abs(diff) <= neighbor_gap * 2.0:
+                if abs(diff) <= min_dev:
                     valid = False
                     break
                 cur_sign = 1 if diff > 0.0 else -1
@@ -157,9 +157,15 @@ def _find_spike_indices(
                 elif cur_sign != sign:
                     valid = False
                     break
-            if valid:
-                matched_end = j
-                break
+
+            if not valid or sign == 0:
+                continue
+            # Require a sharp cliff away from the curve on entry and back toward it on exit.
+            if (ys[i] - ys[left]) * sign <= cliff_tol or (ys[right] - ys[j]) * sign >= -cliff_tol:
+                continue
+
+            matched_end = j
+            break
 
         if matched_end >= i:
             spike_indices.update(range(i, matched_end + 1))
@@ -170,51 +176,95 @@ def _find_spike_indices(
     return spike_indices
 
 
-def _remove_random_spikes(fcurves: Any) -> int:
-    """Delete 1-frame and short plateau glitch keyframes across quaternion, Euler, and location curves."""
+def _find_step_cliff_indices(xs: list[float], ys: list[float], step_tol: float) -> set[int]:
+    """Detect sudden 1-frame vertical step jumps or step-undershoots on pole curves."""
+    n = len(xs)
+    if n < 4:
+        return set()
+
+    cliff_indices: set[int] = set()
+    i = 1
+    while i < n - 1:
+        dx = xs[i] - xs[i - 1]
+        if dx <= 0.0 or dx > 2.5:
+            i += 1
+            continue
+
+        jump = abs(ys[i] - ys[i - 1])
+        if jump <= step_tol:
+            i += 1
+            continue
+
+        v_prev = abs(ys[i - 1] - ys[i - 2]) / max(xs[i - 1] - xs[i - 2], 1.0) if i >= 2 else 0.0
+        v_next = abs(ys[i + 1] - ys[i]) / max(xs[i + 1] - xs[i], 1.0) if i + 1 < n else 0.0
+        # Compare against the calmer side so step-undershoots (large v_next recovery) are still caught.
+        calm_vel = min(v_prev, v_next) if (i >= 2 and i + 1 < n) else max(v_prev, v_next)
+        if jump > max(step_tol, calm_vel * 3.5):
+            cliff_indices.add(i)
+            i += 2
+        else:
+            i += 1
+
+    return cliff_indices
+
+
+def _delete_indices_and_bezier_neighbors(fc: Any, indices_to_delete: list[int]) -> int:
+    """Delete spike keyframes and set immediate surviving neighbors to AUTO_CLAMPED BEZIER."""
+    if not indices_to_delete:
+        return 0
+
+    kps = fc.keyframe_points
+    total = len(kps)
+    del_set = set(indices_to_delete)
+
+    neighbor_frames: set[float] = set()
+    for idx in indices_to_delete:
+        if idx - 1 >= 0 and (idx - 1) not in del_set:
+            neighbor_frames.add(round(float(kps[idx - 1].co.x), 3))
+        if idx + 1 < total and (idx + 1) not in del_set:
+            neighbor_frames.add(round(float(kps[idx + 1].co.x), 3))
+
+    for idx in sorted(del_set, reverse=True):
+        kps.remove(kps[idx], fast=True)
+
+    if neighbor_frames:
+        for kp in kps:
+            if round(float(kp.co.x), 3) in neighbor_frames:
+                kp.interpolation = "BEZIER"
+                kp.handle_left_type = "AUTO_CLAMPED"
+                kp.handle_right_type = "AUTO_CLAMPED"
+
+    fc.update()
+    return len(del_set)
+
+
+def _remove_random_spikes_once(fcurves: Any) -> int:
+    """Single pass deleting glitch spike keyframes and smoothing their surviving neighbors."""
     spikes_removed = 0
 
     quat_groups: dict[str, dict[int, Any]] = {}
+    pole_groups: dict[str, dict[int, Any]] = {}
     for fc in fcurves:
-        bname = _extract_bone_name(_QUAT_PATH_RE, getattr(fc, "data_path", ""))
+        data_path = getattr(fc, "data_path", "")
+        bname = _extract_bone_name(_QUAT_PATH_RE, data_path)
         if bname is not None:
             idx = int(getattr(fc, "array_index", -1))
             if 0 <= idx <= 3:
                 quat_groups.setdefault(bname, {})[idx] = fc
-
-    for channels in quat_groups.values():
-        spike_frames: set[float] = set()
-        for fc in channels.values():
-            kps = list(fc.keyframe_points)
-            xs = [float(kp.co.x) for kp in kps]
-            ys = [float(kp.co.y) for kp in kps]
-            for idx in _find_spike_indices(xs, ys, cliff_tol=0.28):
-                spike_frames.add(round(xs[idx], 3))
-
-        if not spike_frames:
             continue
 
-        # Remove synchronized across all 4 quaternion channels so W/X/Y/Z stay aligned.
-        for fc in channels.values():
-            kps = fc.keyframe_points
-            to_del = [idx for idx, kp in enumerate(kps) if round(float(kp.co.x), 3) in spike_frames]
-            if to_del:
-                for idx in reversed(to_del):
-                    kps.remove(kps[idx], fast=True)
-                fc.update()
-        spikes_removed += len(spike_frames)
-
-    for fc in fcurves:
-        data_path = getattr(fc, "data_path", "")
         bname = _extract_bone_name(_LOC_PATH_RE, data_path)
         if bname is not None:
             lower = bname.lower()
-            is_ik = any(tok in lower for tok in _POLE_BONE_TOKENS) or any(
-                tok in lower for tok in _IK_EFFECTOR_TOKENS
-            )
-            cliff_tol = 0.12 if is_ik else 0.15
+            if any(tok in lower for tok in _POLE_BONE_TOKENS):
+                idx = int(getattr(fc, "array_index", -1))
+                if 0 <= idx <= 2:
+                    pole_groups.setdefault(bname, {})[idx] = fc
+                continue
+            is_effector = any(tok in lower for tok in _IK_EFFECTOR_TOKENS)
+            cliff_tol = 0.10 if is_effector else 0.14
         elif _extract_bone_name(_EULER_PATH_RE, data_path) is not None:
-            cliff_tol = 0.55
+            cliff_tol = 0.50
         else:
             continue
 
@@ -224,13 +274,75 @@ def _remove_random_spikes(fcurves: Any) -> int:
         xs = [float(kp.co.x) for kp in kps]
         ys = [float(kp.co.y) for kp in kps]
         to_del = sorted(_find_spike_indices(xs, ys, cliff_tol=cliff_tol))
-        if to_del:
-            for idx in reversed(to_del):
-                kps.remove(kps[idx], fast=True)
-            fc.update()
-            spikes_removed += len(to_del)
+        spikes_removed += _delete_indices_and_bezier_neighbors(fc, to_del)
+
+    for channels in quat_groups.values():
+        spike_frames: set[float] = set()
+        for fc in channels.values():
+            kps = list(fc.keyframe_points)
+            xs = [float(kp.co.x) for kp in kps]
+            ys = [float(kp.co.y) for kp in kps]
+            for idx in _find_spike_indices(xs, ys, cliff_tol=0.25):
+                spike_frames.add(round(xs[idx], 3))
+
+        if not spike_frames:
+            continue
+
+        # Remove synchronized across all 4 quaternion channels so W/X/Y/Z stay aligned.
+        for fc in channels.values():
+            to_del = [
+                idx for idx, kp in enumerate(fc.keyframe_points)
+                if round(float(kp.co.x), 3) in spike_frames
+            ]
+            _delete_indices_and_bezier_neighbors(fc, to_del)
+        spikes_removed += len(spike_frames)
+
+    for channels in pole_groups.values():
+        pole_spike_frames: set[float] = set()
+        for fc in channels.values():
+            kps = list(fc.keyframe_points)
+            if len(kps) < 3:
+                continue
+            xs = [float(kp.co.x) for kp in kps]
+            ys = [float(kp.co.y) for kp in kps]
+            curve_range = max(ys) - min(ys)
+            cliff_tol = min(0.06, max(0.03, 0.14 * curve_range))
+            spike_idx = _find_spike_indices(
+                xs, ys, cliff_tol=cliff_tol, max_burst_keys=16, max_burst_frames=20.0
+            )
+            for idx in spike_idx:
+                pole_spike_frames.add(round(xs[idx], 3))
+            step_tol = min(0.065, max(0.04, 0.16 * curve_range))
+            for idx in _find_step_cliff_indices(xs, ys, step_tol=step_tol):
+                # Skip exit anchors of an already-detected spike burst so good neighbors survive.
+                if (idx - 1) in spike_idx or idx in spike_idx:
+                    continue
+                pole_spike_frames.add(round(xs[idx], 3))
+
+        if not pole_spike_frames:
+            continue
+
+        # Remove pole spikes across X/Y/Z together so the 3D pole path bridges cleanly.
+        for fc in channels.values():
+            to_del = [
+                idx for idx, kp in enumerate(fc.keyframe_points)
+                if round(float(kp.co.x), 3) in pole_spike_frames
+            ]
+            _delete_indices_and_bezier_neighbors(fc, to_del)
+        spikes_removed += len(pole_spike_frames)
 
     return spikes_removed
+
+
+def _remove_random_spikes(fcurves: Any) -> int:
+    """Run up to two passes of spike deletion to catch back-to-back glitch bursts."""
+    total_removed = 0
+    for _ in range(2):
+        removed = _remove_random_spikes_once(fcurves)
+        total_removed += removed
+        if removed == 0:
+            break
+    return total_removed
 
 
 def _clamp_bezier_handles(fcurves: Any) -> None:
