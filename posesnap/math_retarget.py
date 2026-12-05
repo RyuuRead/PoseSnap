@@ -129,6 +129,11 @@ def compute_ik_pole_world(
     bend_len = d_bend.length
     # Smoothly blend toward the anatomical fallback when the limb is nearly straight to prevent pole snaps.
     blend_threshold = 0.015
+    if (limb_kind or "ARM").upper() == "LEG" and fallback_dir is None and 1e-4 < bend_len < 0.08:
+        if (d_bend / bend_len).dot(safe_fallback) < -0.25:
+            bend_dir = safe_fallback
+            dist = pole_factor * ac_len if ac_len >= 1e-4 else max(pole_factor * ab.length * 2.0, 0.15)
+            return b + bend_dir * dist
     if bend_len >= blend_threshold:
         bend_dir = d_bend / bend_len
     elif bend_len >= 1e-4:
@@ -224,6 +229,15 @@ def _has_modified_ancestor(pbone: Any, known_arm_matrices: dict[str, Matrix]) ->
     return False
 
 
+def _has_constrained_ancestor(pbone: Any) -> bool:
+    curr = getattr(pbone, "parent", None)
+    while curr is not None:
+        if getattr(curr, "constraints", None):
+            return True
+        curr = getattr(curr, "parent", None)
+    return False
+
+
 def _get_effective_arm_matrix(pbone: Any, known_arm_matrices: dict[str, Matrix]) -> Matrix:
     if pbone.name in known_arm_matrices:
         return known_arm_matrices[pbone.name]
@@ -281,7 +295,17 @@ def _apply_world_transform_to_bone(
     known_arm_matrices: dict[str, Matrix],
     options: RetargetOptions,
     frame: float,
+    context: Any = None,
 ) -> None:
+    if (
+        context is not None
+        and hasattr(context, "view_layer")
+        and known_arm_matrices
+        and _has_constrained_ancestor(pbone)
+    ):
+        context.view_layer.update()
+        known_arm_matrices.clear()
+
     arm_world = getattr(target_rig, "matrix_world", None) or Matrix.Identity(4)
     arm_world_inv = arm_world.inverted_safe()
     r_arm_inv = arm_world_inv.to_3x3().normalized()
@@ -328,6 +352,7 @@ def _retarget_bone_rotation(
     known_arm_matrices: dict[str, Matrix],
     options: RetargetOptions,
     frame: float,
+    context: Any = None,
 ) -> None:
     arm_world = getattr(target_rig, "matrix_world", None) or Matrix.Identity(4)
     tgt_rest_world = arm_world @ pbone.bone.matrix_local
@@ -341,6 +366,7 @@ def _retarget_bone_rotation(
         known_arm_matrices=known_arm_matrices,
         options=options,
         frame=frame,
+        context=context,
     )
 
 
@@ -393,12 +419,16 @@ def retarget_pose_from_snapshot(
     if opts.use_torso:
         torso_pb = pose_bones.get("torso")
         if torso_pb is not None:
-            hip_chain = ("腰", "下半身", "グルーブ", "センター", "全ての親")
+            hip_chain = ("腰", "グルーブ", "センター", "全ての親")
             present_tfs: list[BoneTransform] = []
             for cand in hip_chain:
                 _, tf = _resolve_snapshot_tf(snapshot, (cand,))
                 if tf is not None and tf not in present_tfs:
                     present_tfs.append(tf)
+            if not present_tfs:
+                _, lower_tf = _resolve_snapshot_tf(snapshot, ("下半身",))
+                if lower_tf is not None:
+                    present_tfs.append(lower_tf)
 
             if present_tfs:
                 best_pos_tf = max(
@@ -428,6 +458,7 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices=known_arm_matrices,
                     options=opts,
                     frame=frame,
+                    context=context,
                 )
                 stats["torso"] += 1
 
@@ -443,31 +474,12 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
-                )
-                stats["torso"] += 1
-
-        spine_fk_pb = pose_bones.get("spine_fk")
-        if spine_fk_pb is not None:
-            _, sfk_tf = _resolve_snapshot_tf(
-                snapshot,
-                bone_map.TORSO_SPINE_HEAD_CANDIDATES["spine_fk"],
-            )
-            if sfk_tf is not None:
-                _retarget_bone_rotation(
-                    target_rig,
-                    spine_fk_pb,
-                    sfk_tf.rest_world,
-                    sfk_tf.pose_world,
-                    known_arm_matrices,
-                    opts,
-                    frame,
+                    context=context,
                 )
                 stats["torso"] += 1
 
         chest_pb = pose_bones.get("chest")
-        if chest_pb is not None and (
-            not getattr(chest_pb, "children", ()) or "spine_fk.001" not in pose_bones
-        ):
+        if chest_pb is not None and "spine_fk.001" not in pose_bones:
             _, chest_tf = _resolve_snapshot_tf(
                 snapshot,
                 bone_map.TORSO_SPINE_HEAD_CANDIDATES["chest"],
@@ -481,10 +493,11 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
+                    context=context,
                 )
                 stats["torso"] += 1
 
-        for spine_name in ("spine_fk.001", "spine_fk.002", "spine_fk.003"):
+        for spine_name in ("spine_fk.001", "spine_fk.002", "spine_fk.003", "spine_fk"):
             sp_pb = pose_bones.get(spine_name)
             if sp_pb is None:
                 continue
@@ -501,6 +514,7 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
+                    context=context,
                 )
                 stats["torso"] += 1
 
@@ -527,6 +541,7 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
+                    context=context,
                 )
                 stats["torso"] += 1
 
@@ -552,6 +567,7 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
+                    context=context,
                 )
                 stats["head"] += 1
 
@@ -587,6 +603,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices=known_arm_matrices,
                         options=opts,
                         frame=frame,
+                        context=context,
                     )
                     stats["arms"] += 1
 
@@ -611,6 +628,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices=known_arm_matrices,
                         options=opts,
                         frame=frame,
+                        context=context,
                     )
                     stats["arms"] += 1
             else:
@@ -636,6 +654,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices,
                         opts,
                         frame,
+                        context=context,
                     )
                     stats["arms"] += 1
 
@@ -656,6 +675,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices,
                         opts,
                         frame,
+                        context=context,
                     )
                     stats["arms"] += 1
 
@@ -669,6 +689,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices,
                         opts,
                         frame,
+                        context=context,
                     )
                     stats["arms"] += 1
 
@@ -703,6 +724,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices=known_arm_matrices,
                         options=opts,
                         frame=frame,
+                        context=context,
                     )
                     stats["legs"] += 1
 
@@ -727,6 +749,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices=known_arm_matrices,
                         options=opts,
                         frame=frame,
+                        context=context,
                     )
                     stats["legs"] += 1
 
@@ -740,6 +763,7 @@ def retarget_pose_from_snapshot(
                         known_arm_matrices,
                         opts,
                         frame,
+                        context=context,
                     )
                     stats["legs"] += 1
             else:
@@ -764,6 +788,7 @@ def retarget_pose_from_snapshot(
                             known_arm_matrices,
                             opts,
                             frame,
+                            context=context,
                         )
                         stats["legs"] += 1
 
@@ -822,6 +847,7 @@ def retarget_pose_from_snapshot(
                     known_arm_matrices,
                     opts,
                     frame,
+                    context=context,
                 )
                 stats["fingers"] += 1
 

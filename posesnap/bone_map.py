@@ -51,7 +51,7 @@ TORSO_SPINE_HEAD_CANDIDATES: dict[str, tuple[str, ...]] = {
     "root": ("全ての親",),
     "torso": ("センター", "グルーブ", "腰", "全ての親"),
     "hips": ("腰", "下半身"),
-    "spine_fk": ("上半身",),
+    "spine_fk": ("下半身", "腰"),
     "spine_fk.001": ("上半身",),
     "spine_fk.002": ("上半身3", "上半身1"),
     "spine_fk.003": ("上半身2",),

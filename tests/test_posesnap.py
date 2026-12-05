@@ -1374,6 +1374,78 @@ class TestVmdImport(unittest.TestCase):
         blink_fc = next(fc for fc in fcurves if fc.data_path == 'pose.bones["Fader_Blink"].location' and fc.array_index == 1)
         self.assertEqual([int(round(kp.co.x)) for kp in blink_fc.keyframe_points], [1, 7])
 
+    def test_vmd_replace_clears_old_motion_but_keeps_rest_pose_0_1(self):
+        self.assertTrue(
+            bpy.ops.posesnap.import_vmd.get_rna_type().properties["filepath"].is_skip_save
+        )
+
+        q_id = (0.0, 0.0, 0.0, 1.0)
+        q_arm = (0.0, 0.0, math.sin(math.radians(20)), math.cos(math.radians(20)))
+        motion_a = self._build_vmd_bytes(
+            bone_keys=[
+                ("センター", 0, (0.0, 0.0, 0.0), q_id),
+                ("センター", 20, (0.0, 2.0, 0.0), q_id),
+                ("左腕", 0, (0.0, 0.0, 0.0), q_id),
+                ("左腕", 20, (0.0, 0.0, 0.0), q_arm),
+            ],
+            morph_keys=[
+                ("まばたき", 0, 0.0),
+                ("まばたき", 20, 0.9),
+            ],
+        )
+        motion_b = self._build_vmd_bytes(
+            bone_keys=[
+                ("センター", 0, (0.0, 0.0, 0.0), q_id),
+                ("センター", 10, (0.0, 4.0, 0.0), q_id),
+            ],
+            morph_keys=[
+                ("まばたき", 0, 0.0),
+                ("まばたき", 10, 0.5),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path_a = Path(tmp) / "motion_a.vmd"
+            path_b = Path(tmp) / "motion_b.vmd"
+            path_a.write_bytes(motion_a)
+            path_b.write_bytes(motion_b)
+
+            st = set_settings(None, self.rig, "FK", "IK")
+            res_a = bpy.ops.posesnap.import_vmd(
+                filepath=str(path_a),
+                frame_offset=30,
+                preserve_rest_pose=True,
+                replace_existing_motion=True,
+            )
+            self.assertEqual(res_a, {"FINISHED"}, st.last_status)
+
+            action = self.rig.animation_data.action
+            fcurves = compat.get_action_fcurves(action, getattr(self.rig.animation_data, "action_slot", None))
+            torso_fc = next(fc for fc in fcurves if fc.data_path == 'pose.bones["torso"].location' and fc.array_index == 2)
+            self.assertEqual([int(round(kp.co.x)) for kp in torso_fc.keyframe_points], [0, 1, 30, 50])
+
+            res_b = bpy.ops.posesnap.import_vmd(
+                filepath=str(path_b),
+                frame_offset=10,
+                preserve_rest_pose=True,
+                replace_existing_motion=True,
+            )
+            self.assertEqual(res_b, {"FINISHED"}, st.last_status)
+
+        fcurves = compat.get_action_fcurves(self.rig.animation_data.action, getattr(self.rig.animation_data, "action_slot", None))
+        torso_fc = next(fc for fc in fcurves if fc.data_path == 'pose.bones["torso"].location' and fc.array_index == 2)
+        torso_frames = [int(round(kp.co.x)) for kp in torso_fc.keyframe_points]
+        self.assertIn(0, torso_frames)
+        self.assertIn(1, torso_frames)
+        self.assertIn(10, torso_frames)
+        self.assertIn(20, torso_frames)
+        self.assertNotIn(30, torso_frames)
+        self.assertNotIn(50, torso_frames)
+
+        blink_fc = next(fc for fc in fcurves if fc.data_path == 'pose.bones["Fader_Blink"].location' and fc.array_index == 1)
+        blink_frames = [int(round(kp.co.x)) for kp in blink_fc.keyframe_points]
+        self.assertEqual(blink_frames, [0, 1, 10, 20])
+
 
 class TestMotionCleanup(unittest.TestCase):
     def setUp(self):
@@ -1662,6 +1734,169 @@ class TestMotionCleanup(unittest.TestCase):
         self.assertNotIn(132, [int(round(kp.co.x)) for kp in leg_x_fc.keyframe_points])
         self.assertGreater(leg_x_fc.evaluate(132.0), -0.05)
         self.assertNotIn(110, [int(round(kp.co.x)) for kp in arm_y_fc.keyframe_points])
+
+    def test_import_vmd_and_vpd_at_frame_20_preserves_rest_pose_at_0_and_1(self):
+        TestMorphRigIntegration._add_morphrig_bones(self.rig)
+        face_mesh = TestMorphRigIntegration._build_face_mesh("Face_Frame20", self.rig)
+        TestMorphRigIntegration._bind_morphrig_driver(
+            face_mesh, "まばたき", self.rig, "Fader_Blink", 0.10, "LOC_Y", 1.0
+        )
+        bpy.context.view_layer.update()
+
+        q_arm = (0.0, 0.0, math.sin(math.radians(30)), math.cos(math.radians(30)))
+        vmd_bytes = TestVmdImport._build_vmd_bytes(
+            bone_keys=[
+                ("センター", 0, (0.0, 2.5, 0.0), (0.0, 0.0, 0.0, 1.0)),
+                ("左腕", 0, (0.0, 0.0, 0.0), q_arm),
+                ("左腕", 10, (0.0, 0.0, 0.0), q_arm),
+            ],
+            morph_keys=[
+                ("まばたき", 0, 0.8),
+                ("ウィンク", 0, 0.6),
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vmd_path = Path(tmp) / "at20.vmd"
+            vmd_path.write_bytes(vmd_bytes)
+            st = set_settings(None, self.rig, "FK", "IK")
+            bpy.context.scene.frame_start = 1
+            res = bpy.ops.posesnap.import_vmd(
+                filepath=str(vmd_path),
+                frame_offset=20,
+                set_timeline_range=True,
+                preserve_rest_pose=True,
+            )
+            self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        self.assertLessEqual(bpy.context.scene.frame_start, 1)
+        self.assertGreaterEqual(bpy.context.scene.frame_end, 30)
+
+        for rest_frame in (0, 1):
+            bpy.context.scene.frame_set(rest_frame)
+            bpy.context.view_layer.update()
+            self.assertLess(self.rig.pose.bones["torso"].location.length, 1e-4)
+            self.assertLess(Quaternion(self.rig.pose.bones["upper_arm_fk.L"].rotation_quaternion).angle, 1e-3)
+            self.assertAlmostEqual(self.rig.pose.bones["Fader_Blink"].location.y, 0.0, places=4)
+            self.assertAlmostEqual(face_mesh.data.shape_keys.key_blocks["ウィンク"].value, 0.0, places=4)
+
+        bpy.context.scene.frame_set(20)
+        bpy.context.view_layer.update()
+        self.assertGreater(self.rig.pose.bones["torso"].location.length, 0.05)
+        self.assertGreater(Quaternion(self.rig.pose.bones["upper_arm_fk.L"].rotation_quaternion).angle, 0.2)
+        self.assertAlmostEqual(self.rig.pose.bones["Fader_Blink"].location.y, 0.08, places=4)
+        self.assertAlmostEqual(face_mesh.data.shape_keys.key_blocks["ウィンク"].value, 0.6, places=4)
+
+        # Also verify direct .vpd pose import at target_frame=20 preserves rest pose at 0 and 1.
+        clear_scene_objects()
+        rig2 = build_mmr_rig("RIG-MMR-VpdFrame20")
+        with tempfile.TemporaryDirectory() as tmp:
+            vpd_path = Path(tmp) / "pose20.vpd"
+            vpd_path.write_bytes(VPD_SAMPLE.encode("cp932"))
+            st = set_settings(None, rig2, "FK", "IK")
+            res = bpy.ops.posesnap.import_vpd(
+                filepath=str(vpd_path),
+                target_frame=20,
+                preserve_rest_pose=True,
+            )
+            self.assertEqual(res, {"FINISHED"}, st.last_status)
+
+        for rest_frame in (0, 1):
+            bpy.context.scene.frame_set(rest_frame)
+            bpy.context.view_layer.update()
+            self.assertLess(rig2.pose.bones["torso"].location.length, 1e-4)
+            self.assertLess(Quaternion(rig2.pose.bones["upper_arm_fk.L"].rotation_quaternion).angle, 1e-3)
+
+        bpy.context.scene.frame_set(20)
+        bpy.context.view_layer.update()
+        self.assertGreater(rig2.pose.bones["torso"].location.length, 0.05)
+        self.assertGreater(Quaternion(rig2.pose.bones["upper_arm_fk.L"].rotation_quaternion).angle, 0.2)
+
+    def test_non_movable_mmd_bone_translations_ignored(self):
+        from posesnap import math_retarget, vpd_parser
+
+        # Simulate VMD/VPD with large baked translations on non-movable 下半身/上半身
+        # and a known translation on movable センター.
+        vpd_text = (
+            "Vocaloid Pose Data file\r\n"
+            "test.osm;\r\n"
+            "3;\r\n"
+            "Bone0{センター\r\n"
+            "  0.0,0.0,0.0;\r\n"
+            "  0.0,0.0,0.0,1.0;\r\n"
+            "}\r\n"
+            "Bone1{下半身\r\n"
+            "  0.0,0.0,-9.5;\r\n"
+            "  0.0,0.0,0.0,1.0;\r\n"
+            "}\r\n"
+            "Bone2{上半身\r\n"
+            "  0.0,0.0,-9.5;\r\n"
+            "  0.0,0.0,0.0,1.0;\r\n"
+            "}\r\n"
+        )
+        vpd = vpd_parser.parse_vpd_text(vpd_text, scale=0.08)
+        snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
+
+        for bname in ("センター", "下半身", "上半身"):
+            tf = snap.bones[bname]
+            self.assertLess((tf.pose_world.translation - tf.rest_world.translation).length, 1e-5)
+
+        opts = math_retarget.RetargetOptions(insert_keyframes=False)
+        math_retarget.retarget_pose_from_snapshot(bpy.context, snap, self.rig, opts)
+        bpy.context.view_layer.update()
+        self.assertLess(self.rig.pose.bones["torso"].location.length, 1e-5)
+
+    def test_constrained_mch_spine_and_chest_no_double_rotation(self):
+        from posesnap import math_retarget, vpd_parser
+
+        # Add MCH-spine.003 between spine_fk.002 and spine_fk.003 with COPY_TRANSFORMS from chest,
+        # mirroring Rigify/MMR's constrained spine hierarchy.
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb = self.rig.data.edit_bones
+        mch = eb.new("MCH-spine.003")
+        mch.head = eb["spine_fk.003"].head.copy()
+        mch.tail = eb["spine_fk.003"].tail.copy()
+        mch.parent = eb["spine_fk.002"]
+        eb["spine_fk.003"].parent = mch
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        con = self.rig.pose.bones["MCH-spine.003"].constraints.new("COPY_TRANSFORMS")
+        con.target = self.rig
+        con.subtarget = "chest"
+        con.influence = 0.5
+
+        q_upper = Quaternion((1.0, 0.0, 0.0), math.radians(15.0))
+        q_upper2 = Quaternion((1.0, 0.0, 0.0), math.radians(20.0))
+        vpd_text = (
+            "Vocaloid Pose Data file\r\n"
+            "test.osm;\r\n"
+            "2;\r\n"
+            "Bone0{上半身\r\n"
+            "  0.0,0.0,0.0;\r\n"
+            f"  {-q_upper.x:.6f},{-q_upper.z:.6f},{-q_upper.y:.6f},{q_upper.w:.6f};\r\n"
+            "}\r\n"
+            "Bone1{上半身2\r\n"
+            "  0.0,0.0,0.0;\r\n"
+            f"  {-q_upper2.x:.6f},{-q_upper2.z:.6f},{-q_upper2.y:.6f},{q_upper2.w:.6f};\r\n"
+            "}\r\n"
+        )
+        vpd = vpd_parser.parse_vpd_text(vpd_text, scale=0.08)
+        snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
+        opts = math_retarget.RetargetOptions(insert_keyframes=False)
+        math_retarget.retarget_pose_from_snapshot(bpy.context, snap, self.rig, opts)
+        bpy.context.view_layer.update()
+
+        # chest must remain unrotated when spine_fk.001 is present.
+        self.assertLess(Quaternion(self.rig.pose.bones["chest"].rotation_quaternion).angle, 1e-4)
+
+        # spine_fk.003 world rotation must match 上半身2's posed world rotation (35 deg total, not double-rotated).
+        pb3 = self.rig.pose.bones["spine_fk.003"]
+        actual_delta = (
+            pb3.matrix.to_3x3().normalized()
+            @ pb3.bone.matrix_local.to_3x3().normalized().inverted()
+        ).to_quaternion()
+        self.assertAlmostEqual(math.degrees(actual_delta.angle), 35.0, delta=0.5)
 
 
 class TestUnregister(unittest.TestCase):

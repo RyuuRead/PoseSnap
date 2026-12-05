@@ -71,10 +71,27 @@ def mmd_to_blender_quaternion(rot_xyzw: Sequence[float]) -> Quaternion:
     return q.normalized()
 
 
+_MOVABLE_MMD_BONES: frozenset[str] = frozenset(
+    {
+        "全ての親",
+        "センター",
+        "グルーブ",
+        "腰",
+        "足IK親.L",
+        "足IK親.R",
+        "足ＩＫ.L",
+        "足ＩＫ.R",
+        "つま先ＩＫ.L",
+        "つま先ＩＫ.R",
+    }
+)
+
+
 def apply_vpd_bone_local_delta(
     rest_matrix_local: Matrix,
     vpd_entry: VpdBoneEntry,
     scale: float = 0.08,
+    allow_translation: bool = True,
 ) -> Matrix:
     """Convert a VPD bone entry into a local basis 4x4 matrix relative to rest_matrix_local."""
     r_local = rest_matrix_local.to_3x3().normalized()
@@ -82,7 +99,10 @@ def apply_vpd_bone_local_delta(
     mat[1], mat[2] = mat[2].copy(), mat[1].copy()
     conv_mat = mat.transposed()
 
-    loc_basis = (conv_mat @ Vector(vpd_entry.location_mmd)) * float(scale)
+    if allow_translation:
+        loc_basis = (conv_mat @ Vector(vpd_entry.location_mmd)) * float(scale)
+    else:
+        loc_basis = Vector((0.0, 0.0, 0.0))
 
     qx, qy, qz, qw = vpd_entry.rotation_mmd_xyzw
     rot_mmd = Quaternion((qw, qx, qy, qz))
@@ -379,7 +399,14 @@ def _solve_two_bone_leg_ik_in_place(
     r_shin_1 = (q_shin.to_matrix() @ q_thigh.to_matrix() @ r_shin_0).normalized()
     pose_local_map[knee_name] = Matrix.Translation(b_ik) @ r_shin_1.to_4x4()
 
-    r_ankle_1 = w_ik.to_3x3().normalized()
+    r_ik_rest = rest_local_map[ik_name].to_3x3().normalized()
+    r_ankle_rest = rest_local_map[ankle_name].to_3x3().normalized()
+    delta_ik_world = (w_ik.to_3x3().normalized() @ r_ik_rest.inverted_safe()).normalized()
+    r_ankle_1 = (delta_ik_world @ r_ankle_rest).normalized()
+    ankle_vpd = _find_vpd_entry(vpd_data, ankle_name)
+    if ankle_vpd is not None and ankle_vpd.rotation_bl.angle > 1e-5:
+        ankle_local = apply_vpd_bone_local_delta(rest_local_map[ankle_name], ankle_vpd).to_3x3().normalized()
+        r_ankle_1 = (r_ankle_1 @ ankle_local).normalized()
     w_ankle_1 = Matrix.Translation(c_ik) @ r_ankle_1.to_4x4()
     pose_local_map[ankle_name] = w_ankle_1
 
@@ -609,7 +636,12 @@ def build_virtual_snapshot_from_vpd(
 
         vpd_entry = _find_vpd_entry(vpd_data, mmd_name)
         if vpd_entry is not None:
-            basis_mat = apply_vpd_bone_local_delta(rest_mat, vpd_entry, scale=scale)
+            basis_mat = apply_vpd_bone_local_delta(
+                rest_mat,
+                vpd_entry,
+                scale=scale,
+                allow_translation=(mmd_name in _MOVABLE_MMD_BONES),
+            )
         else:
             basis_mat = Matrix.Identity(4)
 
@@ -648,9 +680,30 @@ def apply_vpd_to_mmr(
     target_rig: Any,
     options: RetargetOptions | None = None,
     scale: float = 0.08,
+    preserve_rest_pose: bool = False,
 ) -> dict[str, int]:
     """Parse a .vpd file, solve its virtual MMD skeleton in memory, and retarget to an MMR rig."""
+    from . import compat
+
     opts = options or RetargetOptions()
     vpd_data = parse_vpd_file(filepath, scale=scale)
     snapshot = build_virtual_snapshot_from_vpd(vpd_data, target_rig, scale=scale)
-    return retarget_pose_from_snapshot(context, snapshot, target_rig, opts)
+    stats = retarget_pose_from_snapshot(context, snapshot, target_rig, opts)
+
+    if preserve_rest_pose and opts.insert_keyframes and opts.frame is not None and int(opts.frame) > 1:
+        target_frame = int(opts.frame)
+        compat.ensure_rest_pose_anchors(target_rig, target_frame)
+        if opts.use_morphs and snapshot.morphs:
+            from . import morph_retarget
+
+            seen_ids: set[int] = {id(target_rig)}
+            for mesh_obj in morph_retarget.find_armature_meshes(target_rig, context):
+                sk = getattr(mesh_obj.data, "shape_keys", None)
+                if sk is not None:
+                    compat.ensure_rest_pose_anchors(sk, target_frame)
+                    for binding in morph_retarget.build_shape_key_driver_map(sk).values():
+                        if id(binding.armature) not in seen_ids:
+                            seen_ids.add(id(binding.armature))
+                            compat.ensure_rest_pose_anchors(binding.armature, target_frame)
+
+    return stats
