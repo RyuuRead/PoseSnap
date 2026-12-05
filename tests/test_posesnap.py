@@ -1898,6 +1898,38 @@ class TestMotionCleanup(unittest.TestCase):
         ).to_quaternion()
         self.assertAlmostEqual(math.degrees(actual_delta.angle), 35.0, delta=0.5)
 
+    def test_ik_target_with_use_local_location_false(self):
+        from posesnap import math_retarget, vpd_parser
+
+        # Mirror Rigify/MMR hand_ik.L: rest bone tilted ~60 deg with use_local_location = False.
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb = self.rig.data.edit_bones["hand_ik.L"]
+        eb.tail = eb.head + Vector((0.05, 0.08, -0.05))
+        eb.use_local_location = False
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        q_arm = Quaternion((0.0, 1.0, 0.0), math.radians(30.0))
+        vpd_text = (
+            "Vocaloid Pose Data file\r\n"
+            "test.osm;\r\n"
+            "1;\r\n"
+            "Bone0{左腕\r\n"
+            "  0.0,0.0,0.0;\r\n"
+            f"  {-q_arm.x:.6f},{-q_arm.z:.6f},{-q_arm.y:.6f},{q_arm.w:.6f};\r\n"
+            "}\r\n"
+        )
+        vpd = vpd_parser.parse_vpd_text(vpd_text, scale=0.08)
+        snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
+        expected_pos = snap.bones["手首.L"].pose_world.translation.copy()
+
+        opts = math_retarget.RetargetOptions(arms_mode="IK", insert_keyframes=False)
+        math_retarget.retarget_pose_from_snapshot(bpy.context, snap, self.rig, opts)
+        bpy.context.view_layer.update()
+
+        actual_pos = self.rig.pose.bones["hand_ik.L"].matrix.translation
+        self.assertLess((actual_pos - expected_pos).length, 1e-4)
+
 
 class TestUnregister(unittest.TestCase):
     def test_unregister_register_cycle(self):

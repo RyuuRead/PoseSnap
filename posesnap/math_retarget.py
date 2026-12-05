@@ -315,10 +315,20 @@ def _apply_world_transform_to_bone(
 
     do_loc = target_pos_world is not None
     do_rot = target_rot_world is not None
+    use_local_loc = getattr(pbone.bone, "use_local_location", True)
+    parent = getattr(pbone, "parent", None)
 
     if do_loc:
         target_pos_arm = arm_world_inv @ target_pos_world
-        v_loc = rest_in_pose.inverted_safe() @ target_pos_arm
+        if use_local_loc:
+            v_loc = rest_in_pose.inverted_safe() @ target_pos_arm
+        else:
+            delta_arm = target_pos_arm - rest_in_pose.translation
+            if parent is not None:
+                parent_arm = _get_effective_arm_matrix(parent, known_arm_matrices)
+                v_loc = parent_arm.to_3x3().inverted_safe() @ delta_arm
+            else:
+                v_loc = delta_arm
         pbone.location = v_loc
     else:
         v_loc = Vector(pbone.location)
@@ -330,8 +340,19 @@ def _apply_world_transform_to_bone(
     else:
         r_basis = pbone.matrix_basis.to_3x3().normalized()
 
-    new_basis = Matrix.Translation(v_loc) @ r_basis.to_4x4()
-    known_arm_matrices[pbone.name] = rest_in_pose @ new_basis
+    if use_local_loc:
+        new_basis = Matrix.Translation(v_loc) @ r_basis.to_4x4()
+        known_arm_matrices[pbone.name] = rest_in_pose @ new_basis
+    else:
+        if do_loc:
+            pos_arm = target_pos_arm
+        elif parent is not None:
+            parent_arm = _get_effective_arm_matrix(parent, known_arm_matrices)
+            pos_arm = rest_in_pose.translation + (parent_arm.to_3x3() @ v_loc)
+        else:
+            pos_arm = rest_in_pose.translation + v_loc
+        rot_arm = (r_rest_in_pose @ r_basis).normalized()
+        known_arm_matrices[pbone.name] = Matrix.Translation(pos_arm) @ rot_arm.to_4x4()
 
     if options.insert_keyframes:
         compat.insert_pose_keyframes(
