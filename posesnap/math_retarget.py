@@ -25,6 +25,9 @@ class RetargetOptions:
     hip_scale_ratio: float = 1.0
     insert_keyframes: bool = False
     frame: int | None = None
+    defer_update: bool = False
+    keyframe_buffer: dict[tuple[str, int, str], list[tuple[float, float]]] | None = None
+    switch_state_cache: dict[tuple[str, str], Any] | None = None
 
 
 @dataclass
@@ -38,6 +41,7 @@ class PoseSnapshot:
     armature_world: Matrix
     bones: dict[str, BoneTransform] = field(default_factory=dict)
     morphs: dict[str, float] = field(default_factory=dict)
+    leg_ik_active: dict[str, bool] = field(default_factory=dict)
 
 
 def compute_rest_offset(src_rest_world: Matrix, tgt_rest_world: Matrix) -> Matrix:
@@ -287,6 +291,62 @@ def _assign_pose_bone_basis_rotation(pbone: Any, r_basis: Matrix) -> None:
         pbone.rotation_euler = r_basis.to_euler(mode, pbone.rotation_euler)
 
 
+def _buffer_pose_keyframes(
+    pbone: Any,
+    frame: float,
+    do_loc: bool,
+    do_rot: bool,
+    do_scale: bool,
+    keyframe_buffer: dict[tuple[str, int, str], list[tuple[float, float]]],
+    group_name: str | None = None,
+) -> None:
+    escaped = pbone.name.replace("\\", "\\\\").replace('"', '\\"')
+    prefix = f'pose.bones["{escaped}"].'
+    grp = group_name if group_name is not None else pbone.name
+    fval = float(frame)
+    if do_loc:
+        loc = pbone.location
+        dp = prefix + "location"
+        for idx in range(3):
+            keyframe_buffer.setdefault((dp, idx, grp), []).append((fval, float(loc[idx])))
+    if do_rot:
+        rot_attr = compat._rotation_data_path(pbone)
+        dp = prefix + rot_attr
+        rot_val = getattr(pbone, rot_attr)
+        n_comp = 4 if rot_attr in ("rotation_quaternion", "rotation_axis_angle") else 3
+        for idx in range(n_comp):
+            keyframe_buffer.setdefault((dp, idx, grp), []).append((fval, float(rot_val[idx])))
+    if do_scale:
+        sc = pbone.scale
+        dp = prefix + "scale"
+        for idx in range(3):
+            keyframe_buffer.setdefault((dp, idx, grp), []).append((fval, float(sc[idx])))
+
+
+def _emit_switch_prop_keyframe(
+    pbone: Any,
+    prop_name: str,
+    value: Any,
+    frame: float,
+    options: RetargetOptions,
+) -> None:
+    pbone[prop_name] = value
+    if not options.insert_keyframes:
+        return
+    if options.switch_state_cache is not None:
+        ckey = (pbone.name, prop_name)
+        if ckey in options.switch_state_cache and options.switch_state_cache[ckey] == value:
+            return
+        options.switch_state_cache[ckey] = value
+    if options.keyframe_buffer is not None:
+        escaped_b = pbone.name.replace("\\", "\\\\").replace('"', '\\"')
+        escaped_p = prop_name.replace("\\", "\\\\").replace('"', '\\"')
+        dp = f'pose.bones["{escaped_b}"]["{escaped_p}"]'
+        options.keyframe_buffer.setdefault((dp, 0, pbone.name), []).append((float(frame), float(value)))
+    else:
+        compat.insert_custom_prop_keyframe(pbone, prop_name, frame)
+
+
 def _apply_world_transform_to_bone(
     target_rig: Any,
     pbone: Any,
@@ -297,15 +357,6 @@ def _apply_world_transform_to_bone(
     frame: float,
     context: Any = None,
 ) -> None:
-    if (
-        context is not None
-        and hasattr(context, "view_layer")
-        and known_arm_matrices
-        and _has_constrained_ancestor(pbone)
-    ):
-        context.view_layer.update()
-        known_arm_matrices.clear()
-
     arm_world = getattr(target_rig, "matrix_world", None) or Matrix.Identity(4)
     arm_world_inv = arm_world.inverted_safe()
     r_arm_inv = arm_world_inv.to_3x3().normalized()
@@ -355,14 +406,25 @@ def _apply_world_transform_to_bone(
         known_arm_matrices[pbone.name] = Matrix.Translation(pos_arm) @ rot_arm.to_4x4()
 
     if options.insert_keyframes:
-        compat.insert_pose_keyframes(
-            pbone,
-            frame=frame,
-            do_loc=do_loc,
-            do_rot=do_rot,
-            do_scale=False,
-            group_name=pbone.name,
-        )
+        if options.keyframe_buffer is not None:
+            _buffer_pose_keyframes(
+                pbone,
+                frame=frame,
+                do_loc=do_loc,
+                do_rot=do_rot,
+                do_scale=False,
+                keyframe_buffer=options.keyframe_buffer,
+                group_name=pbone.name,
+            )
+        else:
+            compat.insert_pose_keyframes(
+                pbone,
+                frame=frame,
+                do_loc=do_loc,
+                do_rot=do_rot,
+                do_scale=False,
+                group_name=pbone.name,
+            )
 
 
 def _retarget_bone_rotation(
@@ -440,24 +502,28 @@ def retarget_pose_from_snapshot(
     if opts.use_torso:
         torso_pb = pose_bones.get("torso")
         if torso_pb is not None:
-            hip_chain = ("腰", "グルーブ", "センター", "全ての親")
-            present_tfs: list[BoneTransform] = []
-            for cand in hip_chain:
+            pos_tfs: list[BoneTransform] = []
+            for cand in ("下半身", "腰", "グルーブ", "センター", "全ての親"):
                 _, tf = _resolve_snapshot_tf(snapshot, (cand,))
-                if tf is not None and tf not in present_tfs:
-                    present_tfs.append(tf)
-            if not present_tfs:
+                if tf is not None and tf not in pos_tfs:
+                    pos_tfs.append(tf)
+
+            rot_tfs: list[BoneTransform] = []
+            for cand in ("腰", "グルーブ", "センター", "全ての親"):
+                _, tf = _resolve_snapshot_tf(snapshot, (cand,))
+                if tf is not None and tf not in rot_tfs:
+                    rot_tfs.append(tf)
+            if not rot_tfs:
                 _, lower_tf = _resolve_snapshot_tf(snapshot, ("下半身",))
                 if lower_tf is not None:
-                    present_tfs.append(lower_tf)
+                    rot_tfs.append(lower_tf)
 
-            if present_tfs:
-                best_pos_tf = max(
-                    present_tfs,
-                    key=lambda t: (t.pose_world.translation - t.rest_world.translation).length,
-                )
-                best_rot_tf = present_tfs[0]
-                for tf in present_tfs:
+            if pos_tfs:
+                # Deterministic priority prevents frame-to-frame source hopping when
+                # parent/child translations partially cancel in virtual snapshots.
+                best_pos_tf = pos_tfs[0]
+                best_rot_tf = rot_tfs[0]
+                for tf in rot_tfs:
                     if _world_rot_delta_angle(tf) > 1e-5:
                         best_rot_tf = tf
                         break
@@ -506,6 +572,14 @@ def retarget_pose_from_snapshot(
                 bone_map.TORSO_SPINE_HEAD_CANDIDATES["chest"],
             )
             if chest_tf is not None:
+                if (
+                    context is not None
+                    and hasattr(context, "view_layer")
+                    and known_arm_matrices
+                    and _has_constrained_ancestor(chest_pb)
+                ):
+                    context.view_layer.update()
+                    known_arm_matrices.clear()
                 _retarget_bone_rotation(
                     target_rig,
                     chest_pb,
@@ -527,6 +601,14 @@ def retarget_pose_from_snapshot(
                 bone_map.TORSO_SPINE_HEAD_CANDIDATES[spine_name],
             )
             if sp_tf is not None:
+                if (
+                    context is not None
+                    and hasattr(context, "view_layer")
+                    and known_arm_matrices
+                    and _has_constrained_ancestor(sp_pb)
+                ):
+                    context.view_layer.update()
+                    known_arm_matrices.clear()
                 _retarget_bone_rotation(
                     target_rig,
                     sp_pb,
@@ -566,7 +648,7 @@ def retarget_pose_from_snapshot(
                 )
                 stats["torso"] += 1
 
-    if context is not None and hasattr(context, "view_layer"):
+    if (not opts.defer_update) and context is not None and hasattr(context, "view_layer"):
         context.view_layer.update()
         known_arm_matrices.clear()
 
@@ -605,11 +687,8 @@ def retarget_pose_from_snapshot(
 
             if arms_ik:
                 if switch_pb is not None:
-                    switch_pb["IK_FK"] = 0.0
-                    switch_pb["pole_vector"] = True
-                    if opts.insert_keyframes:
-                        compat.insert_custom_prop_keyframe(switch_pb, "IK_FK", frame)
-                        compat.insert_custom_prop_keyframe(switch_pb, "pole_vector", frame)
+                    _emit_switch_prop_keyframe(switch_pb, "IK_FK", 0.0, frame, opts)
+                    _emit_switch_prop_keyframe(switch_pb, "pole_vector", True, frame, opts)
 
                 hand_ik_pb = pose_bones.get(f"hand_ik.{side}")
                 if hand_ik_pb is not None and wrist_tf is not None:
@@ -726,21 +805,30 @@ def retarget_pose_from_snapshot(
 
             if legs_ik:
                 if switch_pb is not None:
-                    switch_pb["IK_FK"] = 0.0
-                    switch_pb["pole_vector"] = True
-                    if opts.insert_keyframes:
-                        compat.insert_custom_prop_keyframe(switch_pb, "IK_FK", frame)
-                        compat.insert_custom_prop_keyframe(switch_pb, "pole_vector", frame)
+                    _emit_switch_prop_keyframe(switch_pb, "IK_FK", 0.0, frame, opts)
+                    _emit_switch_prop_keyframe(switch_pb, "pole_vector", True, frame, opts)
 
                 foot_ik_pb = pose_bones.get(f"foot_ik.{side}")
-                if foot_ik_pb is not None and ankle_tf is not None:
+                use_direct_ik = bool(snapshot.leg_ik_active.get(side, False))
+                src_pos_tf = None
+                if use_direct_ik:
+                    _, src_pos_tf = _resolve_snapshot_tf(snapshot, (f"足ＩＫ.{side}",))
+                if src_pos_tf is None:
+                    src_pos_tf = ankle_tf
+
+                if foot_ik_pb is not None and (ankle_tf is not None or src_pos_tf is not None):
                     tgt_rest = arm_world @ foot_ik_pb.bone.matrix_local
-                    r_offset = compute_rest_rotation_offset(ankle_tf.rest_world, tgt_rest)
-                    r_target = (ankle_tf.pose_world.to_3x3().normalized() @ r_offset).normalized()
+                    rot_tf = ankle_tf if ankle_tf is not None else src_pos_tf
+                    r_offset = compute_rest_rotation_offset(rot_tf.rest_world, tgt_rest)
+                    r_target = (rot_tf.pose_world.to_3x3().normalized() @ r_offset).normalized()
+                    foot_delta = (
+                        src_pos_tf.pose_world.translation - src_pos_tf.rest_world.translation
+                    ) * float(opts.hip_scale_ratio)
+                    target_foot_pos = tgt_rest.translation + foot_delta
                     _apply_world_transform_to_bone(
                         target_rig=target_rig,
                         pbone=foot_ik_pb,
-                        target_pos_world=ankle_tf.pose_world.translation,
+                        target_pos_world=target_foot_pos,
                         target_rot_world=r_target,
                         known_arm_matrices=known_arm_matrices,
                         options=opts,
@@ -824,13 +912,9 @@ def retarget_pose_from_snapshot(
                 ik_pb = pose_bones.get(ik_switch_name)
                 if ik_pb is not None:
                     # Rigify finger IK controllers use FK_IK = 0.0 to keep fingers in pure FK mode.
-                    ik_pb["FK_IK"] = 0.0
+                    _emit_switch_prop_keyframe(ik_pb, "FK_IK", 0.0, frame, opts)
                     if "IK_FK" in ik_pb:
-                        ik_pb["IK_FK"] = 1.0
-                    if opts.insert_keyframes:
-                        compat.insert_custom_prop_keyframe(ik_pb, "FK_IK", frame)
-                        if "IK_FK" in ik_pb:
-                            compat.insert_custom_prop_keyframe(ik_pb, "IK_FK", frame)
+                        _emit_switch_prop_keyframe(ik_pb, "IK_FK", 1.0, frame, opts)
 
                 master_name = bone_map.FINGER_MASTER_BONES[(finger, side)]
                 master_pb = pose_bones.get(master_name)
@@ -843,14 +927,25 @@ def retarget_pose_from_snapshot(
                     rest_in_pose = _get_rest_in_parent_pose_arm(master_pb, known_arm_matrices)
                     known_arm_matrices[master_pb.name] = rest_in_pose
                     if opts.insert_keyframes:
-                        compat.insert_pose_keyframes(
-                            master_pb,
-                            frame=frame,
-                            do_loc=True,
-                            do_rot=True,
-                            do_scale=True,
-                            group_name=master_pb.name,
-                        )
+                        if opts.keyframe_buffer is not None:
+                            _buffer_pose_keyframes(
+                                master_pb,
+                                frame=frame,
+                                do_loc=True,
+                                do_rot=True,
+                                do_scale=True,
+                                keyframe_buffer=opts.keyframe_buffer,
+                                group_name=master_pb.name,
+                            )
+                        else:
+                            compat.insert_pose_keyframes(
+                                master_pb,
+                                frame=frame,
+                                do_loc=True,
+                                do_rot=True,
+                                do_scale=True,
+                                group_name=master_pb.name,
+                            )
 
             fk_pairs = bone_map.resolve_finger_fk_pairs(snapshot.bones, target_rig, side)
             for src_name, tgt_name in fk_pairs:
@@ -884,7 +979,7 @@ def retarget_pose_from_snapshot(
         )
         stats.update(morph_stats)
 
-    if context is not None and hasattr(context, "view_layer"):
+    if (not opts.defer_update) and context is not None and hasattr(context, "view_layer"):
         context.view_layer.update()
 
     stats["total"] = (
@@ -904,7 +999,7 @@ def retarget_armature_frame(
     scene = getattr(context, "scene", None) if context is not None else None
     if opts.frame is not None and scene is not None:
         scene.frame_set(int(opts.frame))
-    if context is not None and hasattr(context, "view_layer"):
+    if (not opts.defer_update) and context is not None and hasattr(context, "view_layer"):
         context.view_layer.update()
 
     snapshot = capture_armature_snapshot(src_arm)
@@ -949,7 +1044,7 @@ def bake_armature_range(
 
     if scene is not None:
         scene.frame_set(int(original_frame))
-    if context is not None and hasattr(context, "view_layer"):
+    if (not opts.defer_update) and context is not None and hasattr(context, "view_layer"):
         context.view_layer.update()
 
     return {

@@ -848,6 +848,7 @@ class TestVpdParsing(unittest.TestCase):
         self.assertLess((center.location_bl - Vector((0.08, 0.24, 0.16))).length, 1e-6)
         arm = self._entry(data, "左腕")
         self.assertAlmostEqual(arm.rotation_bl.angle, math.radians(45), places=4)
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             utf8 = Path(tmp) / "utf8.vpd"
             utf8.write_bytes(VPD_SAMPLE.encode("utf-8"))
@@ -908,6 +909,7 @@ class TestVpdApply(unittest.TestCase):
             self.assertEqual(float(self.rig.pose.bones[f"thigh_parent.{side}"]["IK_FK"]), 1.0)
 
     def test_embedded_sample_apply(self):
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sample.vpd"
             path.write_bytes(VPD_SAMPLE.encode("cp932"))
@@ -1020,6 +1022,7 @@ class TestMorphRigIntegration(unittest.TestCase):
             "Morph3{お\n  0.60;\n}\n"
             "Morph4{ウィンク\n  0.40;\n}\n"
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vpd_path = Path(tmp) / "facial.vpd"
             vpd_path.write_bytes(vpd_text.encode("cp932"))
@@ -1108,6 +1111,7 @@ class TestMorphRigIntegration(unittest.TestCase):
             "Morph0{まばたき\n  0.65;\n}\n"
             "Morph1{い\n  0.45;\n}\n"
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vpd_path = Path(tmp) / "plain.vpd"
             vpd_path.write_bytes(vpd_text.encode("utf-8"))
@@ -1117,6 +1121,127 @@ class TestMorphRigIntegration(unittest.TestCase):
 
         self.assertAlmostEqual(self.face_mesh.data.shape_keys.key_blocks["まばたき"].value, 0.65, places=5)
         self.assertAlmostEqual(self.face_mesh.data.shape_keys.key_blocks["い"].value, 0.45, places=5)
+
+    def test_mode2_multi_max_driver_keyframes_board_only(self):
+        from posesnap import compat, morph_retarget, vmd_parser
+
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        for bname, x_off in (
+            ("MorphRig_OF_Brow_In_R", -0.05),
+            ("MorphRig_OF_Lid_Upper_L", 0.05),
+            ("MorphRig_Joy_Eyes", 0.25),
+            ("MorphRig_Sld_Extra_05_Angry_R", 0.40),
+        ):
+            eb = self.rig.data.edit_bones.new(bname)
+            eb.head = Vector((x_off, 0.0, 1.5))
+            eb.tail = Vector((x_off, 0.0, 1.55))
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        sk = self.face_mesh.data.shape_keys
+        kb_angry = self.face_mesh.shape_key_add(name="怒り右", from_mix=False)
+        kb_blink = sk.key_blocks["まばたき"]
+
+        def _bind_multi_max(kb, expr, var_specs):
+            if kb.id_data.animation_data and kb.id_data.animation_data.drivers:
+                for old_fc in list(kb.id_data.animation_data.drivers):
+                    if old_fc.data_path == f'key_blocks["{kb.name}"].value':
+                        kb.id_data.animation_data.drivers.remove(old_fc)
+            fc = kb.driver_add("value")
+            drv = fc.driver
+            drv.type = "SCRIPTED"
+            drv.use_self = False
+            for vname, bname, ttype in var_specs:
+                var = drv.variables.new()
+                var.name = vname
+                var.type = "TRANSFORMS"
+                tgt = var.targets[0]
+                tgt.id = self.rig
+                tgt.bone_target = bname
+                tgt.transform_type = ttype
+                tgt.transform_space = "LOCAL_SPACE"
+            drv.expression = expr
+            fc.update()
+            return fc
+
+        fc_angry = _bind_multi_max(
+            kb_angry,
+            "max(max(0.0, v0 * -50.000000), max(0.0, v1 * 20.000000))",
+            [
+                ("v0", "MorphRig_OF_Brow_In_R", "LOC_Y"),
+                ("v1", "MorphRig_Sld_Extra_05_Angry_R", "LOC_X"),
+            ],
+        )
+        fc_blink = _bind_multi_max(
+            kb_blink,
+            "max(max(0.0, v0 * -40.000000), max(0.0, v1 * -25.000000))",
+            [
+                ("v0", "MorphRig_OF_Lid_Upper_L", "LOC_Y"),
+                ("v1", "MorphRig_Joy_Eyes", "LOC_Y"),
+            ],
+        )
+        self.assertTrue(fc_angry.driver.is_simple_expression)
+        self.assertTrue(fc_blink.driver.is_simple_expression)
+
+        dmap = morph_retarget.build_shape_key_driver_map(sk)
+        self.assertEqual(dmap["怒り右"].bone_name, "MorphRig_Sld_Extra_05_Angry_R")
+        self.assertEqual(dmap["まばたき"].bone_name, "MorphRig_Joy_Eyes")
+
+        dlists = morph_retarget.build_shape_key_driver_lists(sk)
+        self.assertEqual(len(dlists["怒り右"]), 2)
+        self.assertEqual(len(dlists["まばたき"]), 2)
+
+        # VPD / dense apply should keyframe only the external board bones.
+        stats = morph_retarget.apply_morphs_to_target(
+            bpy.context,
+            self.rig,
+            {"怒り右": 0.75, "まばたき": 0.50},
+            insert_keyframes=True,
+            frame=5,
+            meshes=[self.face_mesh],
+        )
+        self.assertEqual(stats["morphs_driven"], 2)
+        self.assertEqual(stats["morphs_direct"], 0)
+        bpy.context.view_layer.update()
+        self.assertAlmostEqual(kb_angry.value, 0.75, places=3)
+        self.assertAlmostEqual(kb_blink.value, 0.50, places=3)
+
+        # VMD sparse apply on separate frames should also target only board bones.
+        tracks = {
+            "怒り右": [
+                vmd_parser.VmdMorphKey(frame=0, weight=0.0),
+                vmd_parser.VmdMorphKey(frame=10, weight=0.60),
+            ],
+            "まばたき": [
+                vmd_parser.VmdMorphKey(frame=0, weight=0.0),
+                vmd_parser.VmdMorphKey(frame=12, weight=0.80),
+            ],
+        }
+        vmd_stats = morph_retarget.apply_vmd_morph_tracks_sparse(
+            bpy.context,
+            self.rig,
+            tracks,
+            frame_start=0,
+            frame_end=15,
+            frame_offset=1,
+            meshes=[self.face_mesh],
+        )
+        self.assertEqual(vmd_stats["morphs_driven"], 2)
+        self.assertEqual(vmd_stats["morphs_direct"], 0)
+
+        fcurves = compat.get_action_fcurves(self.rig.animation_data.action, self.rig.animation_data.action_slot)
+        keyed_paths = {fc.data_path for fc in fcurves}
+        self.assertIn('pose.bones["MorphRig_Sld_Extra_05_Angry_R"].location', keyed_paths)
+        self.assertIn('pose.bones["MorphRig_Joy_Eyes"].location', keyed_paths)
+        self.assertNotIn('pose.bones["MorphRig_OF_Brow_In_R"].location', keyed_paths)
+        self.assertNotIn('pose.bones["MorphRig_OF_Lid_Upper_L"].location', keyed_paths)
+
+        bpy.context.scene.frame_set(11)
+        bpy.context.view_layer.update()
+        self.assertAlmostEqual(kb_angry.value, 0.60, places=3)
+        bpy.context.scene.frame_set(13)
+        bpy.context.view_layer.update()
+        self.assertAlmostEqual(kb_blink.value, 0.80, places=3)
 
 
 class TestVmdImport(unittest.TestCase):
@@ -1190,6 +1315,7 @@ class TestVmdImport(unittest.TestCase):
         self.assertEqual(parsed.frame_min, 0)
         self.assertEqual(parsed.frame_max, 4)
 
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "motion.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1268,6 +1394,7 @@ class TestVmdImport(unittest.TestCase):
                 ("え", 2, 0.50),
             ],
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "facial_only.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1302,6 +1429,7 @@ class TestVmdImport(unittest.TestCase):
             bone_keys=[],
             morph_keys=[("まばたき", 0, 0.6)],
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "blink_only.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1345,6 +1473,7 @@ class TestVmdImport(unittest.TestCase):
             ],
         )
 
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "body.vmd").write_bytes(body_vmd)
             (Path(tmp) / "face.vmd").write_bytes(face_vmd)
@@ -1404,6 +1533,7 @@ class TestVmdImport(unittest.TestCase):
             ],
         )
 
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             path_a = Path(tmp) / "motion_a.vmd"
             path_b = Path(tmp) / "motion_b.vmd"
@@ -1574,6 +1704,7 @@ class TestMotionCleanup(unittest.TestCase):
             ],
             morph_keys=[],
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "cleanup_test.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1611,6 +1742,7 @@ class TestMotionCleanup(unittest.TestCase):
             ],
             morph_keys=[],
         )
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "foot_rot.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1756,6 +1888,7 @@ class TestMotionCleanup(unittest.TestCase):
             ],
         )
 
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vmd_path = Path(tmp) / "at20.vmd"
             vmd_path.write_bytes(vmd_bytes)
@@ -1790,6 +1923,7 @@ class TestMotionCleanup(unittest.TestCase):
         # Also verify direct .vpd pose import at target_frame=20 preserves rest pose at 0 and 1.
         clear_scene_objects()
         rig2 = build_mmr_rig("RIG-MMR-VpdFrame20")
+        import os
         with tempfile.TemporaryDirectory() as tmp:
             vpd_path = Path(tmp) / "pose20.vpd"
             vpd_path.write_bytes(VPD_SAMPLE.encode("cp932"))
@@ -1812,11 +1946,10 @@ class TestMotionCleanup(unittest.TestCase):
         self.assertGreater(rig2.pose.bones["torso"].location.length, 0.05)
         self.assertGreater(Quaternion(rig2.pose.bones["upper_arm_fk.L"].rotation_quaternion).angle, 0.2)
 
-    def test_non_movable_mmd_bone_translations_ignored(self):
+    def test_lower_body_translation_drives_torso_and_leg_ik(self):
         from posesnap import math_retarget, vpd_parser
 
-        # Simulate VMD/VPD with large baked translations on non-movable 下半身/上半身
-        # and a known translation on movable センター.
+        # Mirror 动作2.vmd frame 0: センター is at rest while 下半身 and 上半身 translate forward/down.
         vpd_text = (
             "Vocaloid Pose Data file\r\n"
             "test.osm;\r\n"
@@ -1826,25 +1959,28 @@ class TestMotionCleanup(unittest.TestCase):
             "  0.0,0.0,0.0,1.0;\r\n"
             "}\r\n"
             "Bone1{下半身\r\n"
-            "  0.0,0.0,-9.5;\r\n"
+            "  0.0,-1.0,-2.5;\r\n"
             "  0.0,0.0,0.0,1.0;\r\n"
             "}\r\n"
             "Bone2{上半身\r\n"
-            "  0.0,0.0,-9.5;\r\n"
+            "  0.0,-1.0,-2.5;\r\n"
             "  0.0,0.0,0.0,1.0;\r\n"
             "}\r\n"
         )
         vpd = vpd_parser.parse_vpd_text(vpd_text, scale=0.08)
         snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
 
-        for bname in ("センター", "下半身", "上半身"):
-            tf = snap.bones[bname]
-            self.assertLess((tf.pose_world.translation - tf.rest_world.translation).length, 1e-5)
+        # 下半身 translates -0.20 m in Y and triggers Leg IK so 足首.L stays anchored near rest.
+        lower_dp = snap.bones["下半身"].pose_world.translation - snap.bones["下半身"].rest_world.translation
+        self.assertAlmostEqual(lower_dp.y, -0.20, places=3)
+        ankle_dp = snap.bones["足首.L"].pose_world.translation - snap.bones["足首.L"].rest_world.translation
+        self.assertLess(ankle_dp.length, 0.02)
 
-        opts = math_retarget.RetargetOptions(insert_keyframes=False)
+        opts = math_retarget.RetargetOptions(legs_mode="IK", insert_keyframes=False)
         math_retarget.retarget_pose_from_snapshot(bpy.context, snap, self.rig, opts)
         bpy.context.view_layer.update()
-        self.assertLess(self.rig.pose.bones["torso"].location.length, 1e-5)
+        self.assertAlmostEqual(self.rig.pose.bones["torso"].matrix.translation.y, -0.20, places=3)
+        self.assertLess(self.rig.pose.bones["foot_ik.L"].location.length, 0.02)
 
     def test_constrained_mch_spine_and_chest_no_double_rotation(self):
         from posesnap import math_retarget, vpd_parser
@@ -1931,6 +2067,130 @@ class TestMotionCleanup(unittest.TestCase):
         self.assertLess((actual_pos - expected_pos).length, 1e-4)
 
 
+class TestPerfAndAccuracyRegressions(unittest.TestCase):
+    def setUp(self):
+        clear_scene_objects()
+        self.rig = build_mmr_rig("RIG-MMR-Regress")
+
+    def tearDown(self):
+        clear_scene_objects()
+
+    def test_ik_foot_planted_under_hip_rotation_and_scale(self):
+        from posesnap import vpd_parser
+
+        # Rotate hips without moving 足ＩＫ.L: leg IK must engage and keep foot_ik.L planted.
+        vpd = vpd_parser.VpdPoseData(
+            filepath="",
+            osm_name="Test",
+            declared_bone_count=0,
+            bones={
+                "下半身": vpd_parser.VpdBoneEntry(
+                    name="下半身",
+                    canonical_name="下半身",
+                    location_mmd=(0.0, 0.0, 0.0),
+                    rotation_mmd_xyzw=(0.0, 0.0, 0.0, 1.0),
+                    location_bl=Vector((0.0, 0.0, 0.0)),
+                    rotation_bl=Quaternion((1.0, 0.0, 0.0), math.radians(20.0)),
+                ),
+                "足ＩＫ.L": vpd_parser.VpdBoneEntry(
+                    name="足ＩＫ.L",
+                    canonical_name="足ＩＫ.L",
+                    location_mmd=(0.0, 0.0, 0.0),
+                    rotation_mmd_xyzw=(0.0, 0.0, 0.0, 1.0),
+                    location_bl=Vector((0.0, 0.0, 0.0)),
+                    rotation_bl=Quaternion((1.0, 0.0, 0.0, 0.0)),
+                ),
+            }
+        )
+        snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
+        self.assertTrue(snap.leg_ik_active.get("L", False))
+        rest_foot = (self.rig.matrix_world @ self.rig.pose.bones["foot_ik.L"].bone.matrix_local).translation.copy()
+        opts = math_retarget.RetargetOptions(
+            legs_mode="IK", use_arms=False, use_head=False, use_fingers=False, hip_scale_ratio=1.25
+        )
+        math_retarget.retarget_pose_from_snapshot(bpy.context, snap, self.rig, opts)
+        bpy.context.view_layer.update()
+        actual_foot = (self.rig.matrix_world @ self.rig.pose.bones["foot_ik.L"].matrix).translation
+        self.assertLess((actual_foot - rest_foot).length, 1e-4)
+
+    def test_pure_fk_vpd_does_not_engage_leg_ik(self):
+        from posesnap import vpd_parser
+
+        vpd = vpd_parser.VpdPoseData(
+            filepath="",
+            osm_name="Test",
+            declared_bone_count=0,
+            bones={
+                "ひざ.L": vpd_parser.VpdBoneEntry(
+                    name="ひざ.L",
+                    canonical_name="ひざ.L",
+                    location_mmd=(0.0, 0.0, 0.0),
+                    rotation_mmd_xyzw=(0.0, 0.0, 0.0, 1.0),
+                    location_bl=Vector((0.0, 0.0, 0.0)),
+                    rotation_bl=Quaternion((1.0, 0.0, 0.0), math.radians(45.0)),
+                ),
+            }
+        )
+        snap = vpd_parser.build_virtual_snapshot_from_vpd(vpd, self.rig, scale=0.08)
+        self.assertFalse(snap.leg_ik_active.get("L", False))
+
+    def test_bulk_write_fcurves_preserves_rest_and_writes_handles(self):
+        from posesnap import compat
+
+        pb = self.rig.pose.bones["torso"]
+        pb.location = (0.0, 0.0, 0.0)
+        compat.insert_pose_keyframes(pb, frame=1.0, do_loc=True, do_rot=False)
+        samples = {
+            ('pose.bones["torso"].location', 0, "torso"): [(5.0, 0.25), (10.0, 0.5)],
+        }
+        compat.bulk_write_fcurves(self.rig, samples, interpolation="BEZIER", handle_type="AUTO_CLAMPED")
+        fcurves = compat.get_action_fcurves(self.rig.animation_data.action, self.rig.animation_data.action_slot)
+        fc = next(f for f in fcurves if f.data_path == 'pose.bones["torso"].location' and f.array_index == 0)
+        coords = [(round(float(kp.co.x), 3), round(float(kp.co.y), 3)) for kp in fc.keyframe_points]
+        self.assertEqual(coords, [(1.0, 0.0), (5.0, 0.25), (10.0, 0.5)])
+        self.assertTrue(all(kp.interpolation == "BEZIER" and kp.handle_left_type == "AUTO_CLAMPED" for kp in fc.keyframe_points))
+
+    def test_embedded_morphrig_bones_preserved_across_body_vmd_and_cleanup(self):
+        from posesnap import compat, motion_cleanup, vmd_parser
+
+        # Add a fake embedded MorphRig slider bone with a small pulse keyframe.
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        eb = self.rig.data.edit_bones.new("MorphRig_Sld_Extra_01_Blink")
+        eb.head = (0.5, 0.0, 1.0)
+        eb.tail = (0.5, 0.0, 1.1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        mpb = self.rig.pose.bones["MorphRig_Sld_Extra_01_Blink"]
+        mpb.location = (0.02, 0.0, 0.0)
+        mpb.keyframe_insert(data_path="location", index=0, frame=10.0)
+
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            vmd_path = os.path.join(tmp, "body_only.vmd")
+            vmd_bytes = TestVmdImport._build_vmd_bytes(
+                bone_keys=[("センター", 5, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))],
+                morph_keys=[],
+            )
+            with open(vmd_path, "wb") as f:
+                f.write(vmd_bytes)
+            vmd_parser.apply_vmd_to_mmr(
+                bpy.context, vmd_path, self.rig, auto_cleanup=True, replace_existing_motion=True
+            )
+
+        fcurves = compat.get_action_fcurves(self.rig.animation_data.action, self.rig.animation_data.action_slot)
+        mfc = next(
+            (f for f in fcurves if 'MorphRig_Sld_Extra_01_Blink' in f.data_path and f.array_index == 0),
+            None,
+        )
+        self.assertIsNotNone(mfc)
+        frames = [round(float(kp.co.x), 3) for kp in mfc.keyframe_points]
+        self.assertIn(10.0, frames)
+        motion_cleanup.cleanup_rig_action(self.rig)
+        frames_after = [round(float(kp.co.x), 3) for kp in mfc.keyframe_points]
+        self.assertIn(10.0, frames_after)
+
+
 class TestUnregister(unittest.TestCase):
     def test_unregister_register_cycle(self):
         posesnap.unregister()
@@ -1943,7 +2203,7 @@ class TestUnregister(unittest.TestCase):
 ORDERED_CASES = (
     TestStartupAndRegistration, TestHierarchyMapping, TestPoleAndCalibration, TestRetargetIK,
     TestRetargetFK, TestBake, TestVpdParsing, TestVpdApply, TestMorphRigIntegration,
-    TestVmdImport, TestMotionCleanup, TestUnregister,
+    TestVmdImport, TestMotionCleanup, TestPerfAndAccuracyRegressions, TestUnregister,
 )
 
 

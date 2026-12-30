@@ -131,6 +131,111 @@ def _rotation_data_path(pose_bone: bpy.types.PoseBone) -> str:
     return "rotation_euler"
 
 
+def _ensure_id_action_and_slot(id_block: Any) -> tuple[Any, Any]:
+    """Ensure id_block (Object or ShapeKey/Key) has an Action and Slot (Blender 4.4–5.2+)."""
+    is_key = hasattr(id_block, "key_blocks")
+    if is_key:
+        anim_data = id_block.animation_data
+        if anim_data is None:
+            anim_data = id_block.animation_data_create()
+        action = anim_data.action
+        if action is None:
+            action = bpy.data.actions.new(name=f"{id_block.name}Action")
+            anim_data.action = action
+        slot = getattr(anim_data, "action_slot", None)
+        if hasattr(anim_data, "action_slot") and slot is None and hasattr(action, "slots"):
+            for candidate in action.slots:
+                if getattr(candidate, "target_id_type", None) == "KEY":
+                    slot = candidate
+                    break
+            if slot is None:
+                slot = action.slots.new(id_type="KEY", name=id_block.name)
+            anim_data.action_slot = slot
+        return action, slot
+
+    return ensure_action_and_slot(id_block)
+
+
+def bulk_write_fcurves(
+    id_block: Any,
+    samples_by_channel: dict[tuple[str, int, str], list[tuple[float, float]]],
+    interpolation: str = "BEZIER",
+    handle_type: str = "AUTO_CLAMPED",
+) -> int:
+    """Batch-write buffered (frame, value) samples into F-Curves using foreach_set.
+
+    Keys in samples_by_channel are (data_path, array_index, group_name).
+    Preserves any existing keyframes whose frame is <= 1.0 (e.g. rest-pose anchors)
+    unless overwritten at the same frame.
+    """
+    if id_block is None or not samples_by_channel:
+        return 0
+
+    action, slot = _ensure_id_action_and_slot(id_block)
+    fcurves = get_action_fcurves(action, slot, ensure=True)
+    if fcurves is None:
+        return 0
+
+    fc_map: dict[tuple[str, int], Any] = {}
+    for fc in fcurves:
+        fc_map[(getattr(fc, "data_path", ""), int(getattr(fc, "array_index", 0)))] = fc
+
+    is_bezier = interpolation == "BEZIER"
+    written_curves = 0
+    for (data_path, array_index, group_name), new_samples in samples_by_channel.items():
+        if not new_samples:
+            continue
+
+        fc = fc_map.get((data_path, array_index))
+        merged: dict[float, tuple[float, float]] = {}
+        if fc is not None:
+            kps = fc.keyframe_points
+            for kp in kps:
+                fx = float(kp.co.x)
+                if fx <= 1.0 + 1e-4:
+                    merged[round(fx, 4)] = (fx, float(kp.co.y))
+        else:
+            try:
+                fc = fcurves.new(data_path=data_path, index=array_index, action_group=group_name or "")
+            except TypeError:
+                fc = fcurves.new(data_path=data_path, index=array_index)
+                if group_name and hasattr(fc, "group") and hasattr(action, "groups"):
+                    grp = action.groups.get(group_name) or action.groups.new(name=group_name)
+                    fc.group = grp
+            fc_map[(data_path, array_index)] = fc
+
+        for fx, vy in new_samples:
+            fxf = float(fx)
+            merged[round(fxf, 4)] = (fxf, float(vy))
+
+        ordered = sorted(merged.values(), key=lambda pair: pair[0])
+        count = len(ordered)
+        kps = fc.keyframe_points
+        if len(kps) > 0:
+            kps.clear()
+        kps.add(count)
+
+        flat_co: list[float] = []
+        for fx, vy in ordered:
+            flat_co.append(fx)
+            flat_co.append(vy)
+        kps.foreach_set("co", flat_co)
+
+        if is_bezier:
+            for kp in kps:
+                kp.interpolation = "BEZIER"
+                kp.handle_left_type = handle_type
+                kp.handle_right_type = handle_type
+        else:
+            for kp in kps:
+                kp.interpolation = interpolation
+
+        fc.update()
+        written_curves += 1
+
+    return written_curves
+
+
 def insert_pose_keyframes(
     pose_bone: bpy.types.PoseBone,
     frame: float,
@@ -196,6 +301,113 @@ def insert_shape_key_keyframe(key_block: Any, frame: float) -> None:
             anim_data.action_slot = slot
 
     key_block.keyframe_insert(data_path="value", frame=frame)
+
+
+def _rest_value_for_fcurve(data_path: str, array_index: int) -> float | None:
+    if data_path.startswith("pose.bones["):
+        if data_path.endswith("].rotation_quaternion"):
+            return 1.0 if array_index == 0 else 0.0
+        if data_path.endswith("].location") or data_path.endswith("].rotation_euler"):
+            return 0.0
+        if data_path.endswith("].rotation_axis_angle"):
+            return 0.0
+        if data_path.endswith("].scale"):
+            return 1.0
+        return None
+    if data_path.startswith("key_blocks[") and data_path.endswith("].value"):
+        return 0.0
+    return None
+
+
+def ensure_rest_pose_anchors(
+    id_block: Any,
+    first_motion_frame: float,
+    anchor_frames: tuple[int, ...] = (0, 1),
+) -> int:
+    """Lock rest values at anchor_frames on F-Curves that have no keys before first_motion_frame."""
+    if id_block is None or first_motion_frame <= 1:
+        return 0
+
+    anchors = [float(f) for f in anchor_frames if float(f) < float(first_motion_frame) - 1e-4]
+    if not anchors:
+        return 0
+
+    anim_data = getattr(id_block, "animation_data", None)
+    action = getattr(anim_data, "action", None) if anim_data is not None else None
+    if action is None:
+        return 0
+
+    slot = getattr(anim_data, "action_slot", None)
+    fcurves = get_action_fcurves(action, slot)
+    if not fcurves:
+        return 0
+
+    anchored = 0
+    for fc in fcurves:
+        rest_val = _rest_value_for_fcurve(
+            getattr(fc, "data_path", ""),
+            int(getattr(fc, "array_index", 0)),
+        )
+        if rest_val is None:
+            continue
+        kps = fc.keyframe_points
+        if not kps:
+            continue
+        if any(float(kp.co.x) < float(first_motion_frame) - 1e-4 for kp in kps):
+            continue
+
+        for frame_x in anchors:
+            kp = kps.insert(frame_x, rest_val, options={"FAST"})
+            kp.interpolation = "BEZIER"
+            kp.handle_left_type = "AUTO_CLAMPED"
+            kp.handle_right_type = "AUTO_CLAMPED"
+        fc.update()
+        anchored += 1
+
+    return anchored
+
+
+def clear_keyframes_except_rest(
+    id_block: Any,
+    rest_max_frame: float = 1.0,
+    allowed_data_paths: set[str] | None = None,
+    excluded_bone_prefixes: tuple[str, ...] = (),
+) -> int:
+    """Remove keyframes after rest_max_frame while keeping rest pose keys at frames 0-1."""
+    if id_block is None:
+        return 0
+
+    anim_data = getattr(id_block, "animation_data", None)
+    action = getattr(anim_data, "action", None) if anim_data is not None else None
+    if action is None:
+        return 0
+
+    slot = getattr(anim_data, "action_slot", None)
+    fcurves = get_action_fcurves(action, slot)
+    if not fcurves:
+        return 0
+
+    removed = 0
+    cutoff = float(rest_max_frame) + 1e-4
+    for fc in fcurves:
+        dp = getattr(fc, "data_path", "")
+        if allowed_data_paths is not None and dp not in allowed_data_paths:
+            continue
+        if excluded_bone_prefixes and dp.startswith('pose.bones["'):
+            end_q = dp.find('"]', 12)
+            if end_q != -1:
+                bname = dp[12:end_q].replace('\\"', '"').replace("\\\\", "\\")
+                if bname.startswith(excluded_bone_prefixes):
+                    continue
+        kps = fc.keyframe_points
+        to_del = [idx for idx, kp in enumerate(kps) if float(kp.co.x) > cutoff]
+        if to_del:
+            for idx in reversed(to_del):
+                kps.remove(kps[idx], fast=True)
+            fc.update()
+            removed += len(to_del)
+
+    return removed
 
 
 def _load_icon_names() -> frozenset[str]:

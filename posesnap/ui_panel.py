@@ -219,10 +219,23 @@ class POSESNAP_OT_import_vpd(bpy.types.Operator):
         name="VPD File Path",
         description="Path to the .vpd pose file to apply",
         subtype="FILE_PATH",
+        options={"SKIP_SAVE"},
     )
     filter_glob: bpy.props.StringProperty(
         default="*.vpd",
         options={"HIDDEN"},
+    )
+    target_frame: bpy.props.IntProperty(
+        name="Target Frame",
+        description="Frame where the .vpd pose will be applied (-1 uses Import Frame or current frame)",
+        default=-1,
+        min=-1,
+        max=100000,
+    )
+    preserve_rest_pose: bpy.props.BoolProperty(
+        name="Keep Rest Pose (0-1)",
+        description="Anchor rest pose at frames 0-1 before Target Frame so earlier frames stay in rest pose",
+        default=True,
     )
 
     @classmethod
@@ -234,10 +247,14 @@ class POSESNAP_OT_import_vpd(bpy.types.Operator):
         return _is_valid_armature(settings.target_rig) and _has_any_filter(settings)
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
-        if not self.filepath:
-            context.window_manager.fileselect_add(self)
-            return {"RUNNING_MODAL"}
-        return self.execute(context)
+        scene = getattr(context, "scene", None)
+        settings = getattr(scene, "posesnap", None) if scene is not None else None
+        if settings is not None:
+            self.target_frame = int(getattr(settings, "import_frame", 1))
+            self.preserve_rest_pose = bool(getattr(settings, "preserve_rest_pose", True))
+        self.filepath = ""
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from . import math_retarget, vpd_parser
@@ -262,11 +279,21 @@ class POSESNAP_OT_import_vpd(bpy.types.Operator):
             return {"CANCELLED"}
 
         vpd_scale = _get_addon_vpd_scale(context)
-        frame = int(context.scene.frame_current)
+        if int(self.target_frame) >= 0:
+            frame = int(self.target_frame)
+            explicit_future_frame = frame > 1
+        elif int(getattr(settings, "import_frame", 1)) > 1:
+            frame = int(settings.import_frame)
+            explicit_future_frame = True
+        else:
+            frame = int(context.scene.frame_current)
+            explicit_future_frame = False
+
+        insert_keys = bool(settings.auto_insert_keyframe) or explicit_future_frame
         options = _build_retarget_options(
             settings,
             math_retarget,
-            insert_keyframes=bool(settings.auto_insert_keyframe),
+            insert_keyframes=insert_keys,
             frame=frame,
         )
 
@@ -277,6 +304,7 @@ class POSESNAP_OT_import_vpd(bpy.types.Operator):
                 settings.target_rig,
                 options,
                 scale=vpd_scale,
+                preserve_rest_pose=bool(self.preserve_rest_pose),
             )
         except OSError as exc:
             msg = f"Failed to read .vpd file: {exc}"
@@ -291,7 +319,8 @@ class POSESNAP_OT_import_vpd(bpy.types.Operator):
 
         total = int(stats.get("total", 0))
         filename = os.path.basename(self.filepath)
-        msg = f"Applied {filename} ({total} bones) to {settings.target_rig.name}."
+        frame_note = f" at frame {frame}" if insert_keys else ""
+        msg = f"Applied {filename} ({total} bones) to {settings.target_rig.name}{frame_note}."
         settings.last_status = msg
         self.report({"INFO"}, msg)
         return {"FINISHED"}
@@ -309,11 +338,12 @@ class POSESNAP_OT_import_vmd(bpy.types.Operator):
         name="VMD File Path",
         description="Path to a .vmd motion file to import",
         subtype="FILE_PATH",
+        options={"SKIP_SAVE"},
     )
     directory: bpy.props.StringProperty(
         name="Directory",
         subtype="DIR_PATH",
-        options={"HIDDEN"},
+        options={"HIDDEN", "SKIP_SAVE"},
     )
     files: bpy.props.CollectionProperty(
         name="VMD Files",
@@ -353,6 +383,16 @@ class POSESNAP_OT_import_vmd(bpy.types.Operator):
         description="Fix quaternion or Euler flips, IK pole spikes, Bezier overshoot, and redundant keyframes after import",
         default=True,
     )
+    preserve_rest_pose: bpy.props.BoolProperty(
+        name="Keep Rest Pose (0-1)",
+        description="Anchor rest pose at frames 0-1 before the imported motion starts",
+        default=True,
+    )
+    replace_existing_motion: bpy.props.BoolProperty(
+        name="Replace Existing Motion",
+        description="Clear existing keyframes after frame 1 before importing while keeping rest pose (0-1)",
+        default=True,
+    )
 
     @classmethod
     def poll(cls, context: bpy.types.Context) -> bool:
@@ -379,12 +419,14 @@ class POSESNAP_OT_import_vmd(bpy.types.Operator):
         scene = getattr(context, "scene", None)
         settings = getattr(scene, "posesnap", None) if scene is not None else None
         if settings is not None:
+            self.frame_offset = int(getattr(settings, "import_frame", 1))
             self.frame_step = max(1, int(settings.frame_step))
             self.auto_cleanup = bool(getattr(settings, "auto_cleanup_vmd", True))
-        if not self._resolve_filepaths():
-            context.window_manager.fileselect_add(self)
-            return {"RUNNING_MODAL"}
-        return self.execute(context)
+            self.preserve_rest_pose = bool(getattr(settings, "preserve_rest_pose", True))
+        self.filepath = ""
+        self.files.clear()
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         from . import math_retarget, vmd_parser
@@ -429,6 +471,8 @@ class POSESNAP_OT_import_vmd(bpy.types.Operator):
                 set_timeline_range=bool(self.set_timeline_range),
                 bake_all_frames=bool(self.bake_all_frames),
                 auto_cleanup=bool(self.auto_cleanup),
+                preserve_rest_pose=bool(self.preserve_rest_pose),
+                replace_existing_motion=bool(self.replace_existing_motion),
             )
         except OSError as exc:
             msg = f"Failed to read .vmd file: {exc}"
@@ -689,6 +733,9 @@ class POSESNAP_PT_main(bpy.types.Panel):
 
         vpd_col = box3.column(align=True)
         vpd_col.enabled = has_tgt and any_filter
+        import_row = vpd_col.row(align=True)
+        import_row.prop(settings, "import_frame")
+        import_row.prop(settings, "preserve_rest_pose", toggle=True)
         vpd_col.operator(
             "posesnap.import_vpd",
             icon=compat.safe_icon("IMPORT", "FILE_FOLDER"),

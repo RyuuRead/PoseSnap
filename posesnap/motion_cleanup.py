@@ -15,6 +15,8 @@ _EULER_PATH_RE = re.compile(r'^pose\.bones\[(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\
 
 _POLE_BONE_TOKENS = ("ik_target", "pole")
 _IK_EFFECTOR_TOKENS = ("foot_ik", "hand_ik")
+_EXCLUDED_BONE_PREFIXES = ("MorphRig_", "Fader_")
+_ANY_BONE_PATH_RE = re.compile(r'^pose\.bones\[(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\')\]')
 
 
 def _extract_bone_name(pattern: re.Pattern[str], data_path: str) -> str | None:
@@ -25,6 +27,11 @@ def _extract_bone_name(pattern: re.Pattern[str], data_path: str) -> str | None:
     if raw is None:
         return None
     return raw.replace('\\"', '"').replace("\\'", "'").replace("\\\\", "\\")
+
+
+def _is_excluded_bone_path(data_path: str) -> bool:
+    bname = _extract_bone_name(_ANY_BONE_PATH_RE, data_path)
+    return bname is not None and bname.startswith(_EXCLUDED_BONE_PREFIXES)
 
 
 def _fix_quaternion_flips(fcurves: Any) -> int:
@@ -246,6 +253,8 @@ def _remove_random_spikes_once(fcurves: Any) -> int:
     pole_groups: dict[str, dict[int, Any]] = {}
     for fc in fcurves:
         data_path = getattr(fc, "data_path", "")
+        if _is_excluded_bone_path(data_path):
+            continue
         bname = _extract_bone_name(_QUAT_PATH_RE, data_path)
         if bname is not None:
             idx = int(getattr(fc, "array_index", -1))
@@ -349,7 +358,7 @@ def _clamp_bezier_handles(fcurves: Any) -> None:
     """Use AUTO_CLAMPED handles on Bezier bone curves to stop floor-sink and hold overshoot."""
     for fc in fcurves:
         data_path = getattr(fc, "data_path", "")
-        if not data_path.startswith("pose.bones["):
+        if not data_path.startswith("pose.bones[") or _is_excluded_bone_path(data_path):
             continue
         changed = False
         for kp in fc.keyframe_points:
@@ -367,13 +376,14 @@ def _simplify_redundant_keyframes(fcurves: Any) -> int:
     removed = 0
     for fc in fcurves:
         data_path = getattr(fc, "data_path", "")
-        if not data_path.startswith("pose.bones["):
+        if not data_path.startswith("pose.bones[") or _is_excluded_bone_path(data_path):
             continue
         kps = fc.keyframe_points
         if len(kps) < 3:
             continue
 
         is_rot = "rotation_" in data_path
+        is_foot_ik_loc = (not is_rot) and ".location" in data_path and "foot_ik" in data_path.lower()
         tol = 5e-4 if is_rot else 1e-4
 
         to_remove: list[int] = []
@@ -382,6 +392,17 @@ def _simplify_redundant_keyframes(fcurves: Any) -> int:
             x0, y0 = float(kps[last_kept].co.x), float(kps[last_kept].co.y)
             x1, y1 = float(kps[i].co.x), float(kps[i].co.y)
             x2, y2 = float(kps[i + 1].co.x), float(kps[i + 1].co.y)
+            # Keep rest-pose anchor keyframes in [0, 1] when motion starts later.
+            if x1 <= 1.0 + 1e-4 and x2 > 1.0 + 1e-4:
+                last_kept = i
+                continue
+            # Keep planted hold boundary keys on foot_ik location channels so holds never slide.
+            if is_foot_ik_loc:
+                d_prev = abs(y1 - y0)
+                d_next = abs(y2 - y1)
+                if (d_prev <= tol) != (d_next <= tol):
+                    last_kept = i
+                    continue
             span = x2 - x0
             if span <= 1e-6:
                 to_remove.append(i)

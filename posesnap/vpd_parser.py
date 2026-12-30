@@ -71,22 +71,6 @@ def mmd_to_blender_quaternion(rot_xyzw: Sequence[float]) -> Quaternion:
     return q.normalized()
 
 
-_MOVABLE_MMD_BONES: frozenset[str] = frozenset(
-    {
-        "全ての親",
-        "センター",
-        "グルーブ",
-        "腰",
-        "足IK親.L",
-        "足IK親.R",
-        "足ＩＫ.L",
-        "足ＩＫ.R",
-        "つま先ＩＫ.L",
-        "つま先ＩＫ.R",
-    }
-)
-
-
 def apply_vpd_bone_local_delta(
     rest_matrix_local: Matrix,
     vpd_entry: VpdBoneEntry,
@@ -305,12 +289,13 @@ def _solve_two_bone_leg_ik_in_place(
     pose_local_map: dict[str, Matrix],
     vpd_data: VpdPoseData,
     side: str,
-) -> None:
+) -> bool:
     thigh_name = f"足.{side}"
     knee_name = f"ひざ.{side}"
     ankle_name = f"足首.{side}"
     toe_name = f"つま先.{side}"
     ik_name = f"足ＩＫ.{side}"
+    ik_parent_name = f"足IK親.{side}"
 
     if (
         thigh_name not in pose_local_map
@@ -318,26 +303,36 @@ def _solve_two_bone_leg_ik_in_place(
         or ankle_name not in pose_local_map
         or ik_name not in pose_local_map
     ):
-        return
+        return False
 
     knee_vpd = _find_vpd_entry(vpd_data, knee_name)
     ik_vpd = _find_vpd_entry(vpd_data, ik_name)
+    ik_parent_vpd = _find_vpd_entry(vpd_data, ik_parent_name)
+    mother_vpd = _find_vpd_entry(vpd_data, "全ての親")
     groove_vpd = _find_vpd_entry(vpd_data, "グルーブ")
     center_vpd = _find_vpd_entry(vpd_data, "センター")
-    ik_has_direct_target = ik_vpd is not None and (
-        ik_vpd.location_bl.length > 1e-5 or ik_vpd.rotation_bl.angle > 1e-4
+    waist_vpd = _find_vpd_entry(vpd_data, "腰")
+    lower_vpd = _find_vpd_entry(vpd_data, "下半身")
+    ik_has_direct_target = (
+        ik_vpd is not None and (ik_vpd.location_bl.length > 1e-5 or ik_vpd.rotation_bl.angle > 1e-4)
+    ) or (
+        ik_parent_vpd is not None
+        and (ik_parent_vpd.location_bl.length > 1e-5 or ik_parent_vpd.rotation_bl.angle > 1e-4)
     )
     if not ik_has_direct_target and knee_vpd is not None and knee_vpd.rotation_bl.angle > 0.15:
         # Respect explicit FK knee rotations only when no IK target drives the foot.
-        return
+        return False
 
     has_ik_offset = (
         ik_has_direct_target
-        or (groove_vpd is not None and groove_vpd.location_bl.length > 1e-5)
-        or (center_vpd is not None and center_vpd.location_bl.length > 1e-5)
+        or (mother_vpd is not None and (mother_vpd.location_bl.length > 1e-5 or mother_vpd.rotation_bl.angle > 1e-4))
+        or (groove_vpd is not None and (groove_vpd.location_bl.length > 1e-5 or groove_vpd.rotation_bl.angle > 1e-4))
+        or (center_vpd is not None and (center_vpd.location_bl.length > 1e-5 or center_vpd.rotation_bl.angle > 1e-4))
+        or (waist_vpd is not None and (waist_vpd.location_bl.length > 1e-5 or waist_vpd.rotation_bl.angle > 1e-4))
+        or (lower_vpd is not None and (lower_vpd.location_bl.length > 1e-5 or lower_vpd.rotation_bl.angle > 1e-4))
     )
     if not has_ik_offset:
-        return
+        return False
 
     w_thigh_0 = pose_local_map[thigh_name]
     w_knee_0 = pose_local_map[knee_name]
@@ -352,12 +347,12 @@ def _solve_two_bone_leg_ik_in_place(
     l1 = (b0_pos - a_pos).length
     l2 = (c0_pos - b0_pos).length
     if l1 < 1e-5 or l2 < 1e-5:
-        return
+        return False
 
     u_vec = t_pos - a_pos
     dist = u_vec.length
     if dist < 1e-5:
-        return
+        return False
     u_dir = u_vec / dist
 
     min_d = abs(l1 - l2) + 1e-4
@@ -413,16 +408,22 @@ def _solve_two_bone_leg_ik_in_place(
     if toe_name in pose_local_map and toe_name in rest_local_map:
         rel_toe = w_ankle_0.inverted_safe() @ pose_local_map[toe_name]
         pose_local_map[toe_name] = w_ankle_1 @ rel_toe
+    return True
 
 
-def build_virtual_snapshot_from_vpd(
-    vpd_data: VpdPoseData,
-    target_rig: Any,
-    scale: float = 0.08,
-) -> PoseSnapshot:
-    """Construct a world-space PoseSnapshot from VPD data in memory without creating Blender objects."""
-    arm_world = (getattr(target_rig, "matrix_world", None) or Matrix.Identity(4)).copy()
+@dataclass
+class VirtualRigCache:
+    """Precomputed static virtual MMD skeleton template reused across VMD frames."""
 
+    arm_world: Matrix
+    virtual_hierarchy: list[tuple[str, str | None, tuple[str, ...], Vector]]
+    rest_local_map: dict[str, Matrix]
+    rest_rel_map: dict[str, Matrix]
+    rest_world_map: dict[str, Matrix]
+    norm_name_map: dict[str, str]
+
+
+def _build_virtual_hierarchy_spec(vpd_data: VpdPoseData) -> list[tuple[str, str | None, tuple[str, ...], Vector]]:
     has_upper_3 = _find_vpd_entry(vpd_data, "上半身3") is not None
     has_upper_1 = _find_vpd_entry(vpd_data, "上半身1") is not None
     if has_upper_3:
@@ -605,9 +606,17 @@ def build_virtual_snapshot_from_vpd(
                 ),
             ]
         )
+    return virtual_hierarchy
 
+
+def build_virtual_rig_cache(target_rig: Any, sample_vpd: VpdPoseData) -> VirtualRigCache:
+    """Precompute target rig rest matrices and hierarchy once for fast multi-frame VMD retargeting."""
+    arm_world = (getattr(target_rig, "matrix_world", None) or Matrix.Identity(4)).copy()
+    virtual_hierarchy = _build_virtual_hierarchy_spec(sample_vpd)
     rest_local_map: dict[str, Matrix] = {}
-    pose_local_map: dict[str, Matrix] = {}
+    rest_rel_map: dict[str, Matrix] = {}
+    rest_world_map: dict[str, Matrix] = {}
+    norm_name_map: dict[str, str] = {}
 
     for mmd_name, parent_name, rig_cands, fallback_pos in virtual_hierarchy:
         rest_mat = _lookup_rig_bone_rest_local(target_rig, rig_cands, fallback_pos)
@@ -633,45 +642,82 @@ def build_virtual_snapshot_from_vpd(
             rest_mat = Matrix.Translation(mid_pos) @ fa_mat.to_3x3().normalized().to_4x4()
 
         rest_local_map[mmd_name] = rest_mat
+        rest_world_map[mmd_name] = arm_world @ rest_mat
+        if parent_name is not None and parent_name in rest_local_map:
+            rest_rel_map[mmd_name] = rest_local_map[parent_name].inverted_safe() @ rest_mat
+        norm = bone_map.normalize_mmd_name(mmd_name)
+        if norm:
+            norm_name_map[mmd_name] = norm
 
+    return VirtualRigCache(
+        arm_world=arm_world,
+        virtual_hierarchy=virtual_hierarchy,
+        rest_local_map=rest_local_map,
+        rest_rel_map=rest_rel_map,
+        rest_world_map=rest_world_map,
+        norm_name_map=norm_name_map,
+    )
+
+
+def build_virtual_snapshot_cached(
+    cache: VirtualRigCache,
+    vpd_data: VpdPoseData,
+    scale: float = 0.08,
+) -> PoseSnapshot:
+    """Fast per-frame PoseSnapshot construction using a precomputed VirtualRigCache."""
+    pose_local_map: dict[str, Matrix] = {}
+    rest_local_map = cache.rest_local_map
+    rest_rel_map = cache.rest_rel_map
+    arm_world = cache.arm_world
+
+    for mmd_name, parent_name, _rig_cands, _fallback_pos in cache.virtual_hierarchy:
+        rest_mat = rest_local_map[mmd_name]
         vpd_entry = _find_vpd_entry(vpd_data, mmd_name)
         if vpd_entry is not None:
-            basis_mat = apply_vpd_bone_local_delta(
-                rest_mat,
-                vpd_entry,
-                scale=scale,
-                allow_translation=(mmd_name in _MOVABLE_MMD_BONES),
-            )
+            basis_mat = apply_vpd_bone_local_delta(rest_mat, vpd_entry, scale=scale)
         else:
             basis_mat = Matrix.Identity(4)
 
         if parent_name is None or parent_name not in rest_local_map:
             pose_mat = rest_mat @ basis_mat
         else:
-            parent_rest = rest_local_map[parent_name]
-            parent_pose = pose_local_map[parent_name]
-            rest_rel = parent_rest.inverted_safe() @ rest_mat
-            pose_mat = parent_pose @ rest_rel @ basis_mat
-
+            pose_mat = pose_local_map[parent_name] @ rest_rel_map[mmd_name] @ basis_mat
         pose_local_map[mmd_name] = pose_mat
 
+    leg_ik_active: dict[str, bool] = {}
     for side in ("L", "R"):
-        _solve_two_bone_leg_ik_in_place(rest_local_map, pose_local_map, vpd_data, side)
+        leg_ik_active[side] = _solve_two_bone_leg_ik_in_place(
+            rest_local_map, pose_local_map, vpd_data, side
+        )
 
     snapshot_bones: dict[str, BoneTransform] = {}
-    for mmd_name, rest_local in rest_local_map.items():
-        pose_local = pose_local_map[mmd_name]
+    for mmd_name, pose_local in pose_local_map.items():
         tf = BoneTransform(
-            rest_world=arm_world @ rest_local,
+            rest_world=cache.rest_world_map[mmd_name],
             pose_world=arm_world @ pose_local,
         )
         snapshot_bones[mmd_name] = tf
-        norm = bone_map.normalize_mmd_name(mmd_name)
+        norm = cache.norm_name_map.get(mmd_name)
         if norm:
             snapshot_bones.setdefault(norm, tf)
 
     morphs = {name: float(entry.weight) for name, entry in vpd_data.morphs.items()}
-    return PoseSnapshot(armature_world=arm_world, bones=snapshot_bones, morphs=morphs)
+    return PoseSnapshot(
+        armature_world=arm_world,
+        bones=snapshot_bones,
+        morphs=morphs,
+        leg_ik_active=leg_ik_active,
+    )
+
+
+def build_virtual_snapshot_from_vpd(
+    vpd_data: VpdPoseData,
+    target_rig: Any,
+    scale: float = 0.08,
+) -> PoseSnapshot:
+    """Construct a world-space PoseSnapshot from VPD data in memory without creating Blender objects."""
+    cache = build_virtual_rig_cache(target_rig, vpd_data)
+    return build_virtual_snapshot_cached(cache, vpd_data, scale=scale)
 
 
 def apply_vpd_to_mmr(
@@ -696,14 +742,15 @@ def apply_vpd_to_mmr(
         if opts.use_morphs and snapshot.morphs:
             from . import morph_retarget
 
-            seen_ids: set[int] = {id(target_rig)}
+            seen_ids: set[int] = {morph_retarget._obj_key(target_rig)}
             for mesh_obj in morph_retarget.find_armature_meshes(target_rig, context):
                 sk = getattr(mesh_obj.data, "shape_keys", None)
                 if sk is not None:
                     compat.ensure_rest_pose_anchors(sk, target_frame)
                     for binding in morph_retarget.build_shape_key_driver_map(sk).values():
-                        if id(binding.armature) not in seen_ids:
-                            seen_ids.add(id(binding.armature))
+                        bkey = morph_retarget._obj_key(binding.armature)
+                        if bkey not in seen_ids:
+                            seen_ids.add(bkey)
                             compat.ensure_rest_pose_anchors(binding.armature, target_frame)
 
     return stats

@@ -370,6 +370,26 @@ def sample_vmd_frame_as_vpd(
     )
 
 
+def _reset_pose_bones_to_rest(
+    arm_obj: Any,
+    excluded_bone_prefixes: tuple[str, ...] = (),
+) -> None:
+    pose = getattr(arm_obj, "pose", None)
+    if pose is None:
+        return
+    for pbone in getattr(pose, "bones", ()):
+        if excluded_bone_prefixes and pbone.name.startswith(excluded_bone_prefixes):
+            continue
+        pbone.location = (0.0, 0.0, 0.0)
+        mode = getattr(pbone, "rotation_mode", "QUATERNION")
+        if mode == "QUATERNION":
+            pbone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        elif mode == "AXIS_ANGLE":
+            pbone.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        else:
+            pbone.rotation_euler = (0.0, 0.0, 0.0)
+
+
 def apply_vmds_to_mmr(
     context: Any,
     filepaths: Sequence[str],
@@ -382,6 +402,9 @@ def apply_vmds_to_mmr(
     frame_end: int | None = None,
     set_timeline_range: bool = False,
     bake_all_frames: bool = False,
+    auto_cleanup: bool = True,
+    preserve_rest_pose: bool = True,
+    replace_existing_motion: bool = True,
 ) -> dict[str, int]:
     """Parse and merge one or more .vmd files and import keyframes onto Target MMR."""
     paths = [str(p) for p in filepaths if p]
@@ -401,6 +424,36 @@ def apply_vmds_to_mmr(
     offset = int(frame_offset)
 
     compat.ensure_action_and_slot(target_rig)
+    if replace_existing_motion:
+        if vmd_data.bones:
+            compat.clear_keyframes_except_rest(
+                target_rig,
+                rest_max_frame=1.0,
+                excluded_bone_prefixes=("MorphRig_", "Fader_"),
+            )
+            _reset_pose_bones_to_rest(target_rig, excluded_bone_prefixes=("MorphRig_", "Fader_"))
+        if opts.use_morphs and vmd_data.morphs:
+            from . import morph_retarget
+
+            driven_paths_by_arm: dict[int, tuple[Any, set[str]]] = {}
+            for mesh_obj in morph_retarget.find_armature_meshes(target_rig, context):
+                sk = getattr(mesh_obj.data, "shape_keys", None)
+                if sk is None:
+                    continue
+                compat.clear_keyframes_except_rest(sk, rest_max_frame=1.0)
+                for bindings in morph_retarget.build_shape_key_driver_lists(sk).values():
+                    for binding in bindings:
+                        escaped = binding.bone_name.replace("\\", "\\\\").replace('"', '\\"')
+                        path = f'pose.bones["{escaped}"].location'
+                        akey = morph_retarget._obj_key(binding.armature)
+                        entry = driven_paths_by_arm.get(akey)
+                        if entry is None:
+                            driven_paths_by_arm[akey] = (binding.armature, {path})
+                        else:
+                            entry[1].add(path)
+            for arm_obj, paths in driven_paths_by_arm.values():
+                compat.clear_keyframes_except_rest(arm_obj, rest_max_frame=1.0, allowed_data_paths=paths)
+
     scene = getattr(context, "scene", None) if context is not None else None
     original_frame = getattr(scene, "frame_current", start + offset) if scene is not None else start + offset
 
@@ -420,6 +473,10 @@ def apply_vmds_to_mmr(
         "morph_bones": 0,
     }
 
+    keyframe_buffer: dict[tuple[str, int, str], list[tuple[float, float]]] = {}
+    switch_state_cache: dict[tuple[str, str], Any] = {}
+    rig_cache: vpd_parser.VirtualRigCache | None = None
+
     if not bake_all_frames:
         if vmd_data.bones:
             bone_frames = sorted(
@@ -435,10 +492,27 @@ def apply_vmds_to_mmr(
                     bone_frame_index=bone_frame_index,
                     morph_frame_index={},
                 )
-                snapshot = vpd_parser.build_virtual_snapshot_from_vpd(pose_data, target_rig, scale=scale)
-                frame_opts = replace(opts, use_morphs=False, insert_keyframes=True, frame=bl_frame)
+                if rig_cache is None:
+                    rig_cache = vpd_parser.build_virtual_rig_cache(target_rig, pose_data)
+                snapshot = vpd_parser.build_virtual_snapshot_cached(rig_cache, pose_data, scale=scale)
+                frame_opts = replace(
+                    opts,
+                    use_morphs=False,
+                    insert_keyframes=True,
+                    frame=bl_frame,
+                    defer_update=True,
+                    keyframe_buffer=keyframe_buffer,
+                    switch_state_cache=switch_state_cache,
+                )
                 last_stats = retarget_pose_from_snapshot(context, snapshot, target_rig, frame_opts)
                 frames_baked += 1
+            if keyframe_buffer:
+                compat.bulk_write_fcurves(
+                    target_rig,
+                    keyframe_buffer,
+                    interpolation="BEZIER",
+                    handle_type="AUTO_CLAMPED",
+                )
 
         if opts.use_morphs and vmd_data.morphs:
             from . import morph_retarget
@@ -494,14 +568,57 @@ def apply_vmds_to_mmr(
                     bone_frame_index=bone_frame_index,
                     morph_frame_index=morph_frame_index,
                 )
-                snapshot = vpd_parser.build_virtual_snapshot_from_vpd(pose_data, target_rig, scale=scale)
-                frame_opts = replace(opts, insert_keyframes=True, frame=bl_frame)
+                if rig_cache is None:
+                    rig_cache = vpd_parser.build_virtual_rig_cache(target_rig, pose_data)
+                snapshot = vpd_parser.build_virtual_snapshot_cached(rig_cache, pose_data, scale=scale)
+                frame_opts = replace(
+                    opts,
+                    insert_keyframes=True,
+                    frame=bl_frame,
+                    defer_update=True,
+                    keyframe_buffer=keyframe_buffer,
+                    switch_state_cache=switch_state_cache,
+                )
                 last_stats = retarget_pose_from_snapshot(context, snapshot, target_rig, frame_opts)
                 frames_baked += 1
+            if keyframe_buffer:
+                compat.bulk_write_fcurves(
+                    target_rig,
+                    keyframe_buffer,
+                    interpolation="BEZIER",
+                    handle_type="AUTO_CLAMPED",
+                )
+
+    cleanup_stats: dict[str, int] = {}
+    if auto_cleanup and vmd_data.bones:
+        from . import motion_cleanup
+
+        cleanup_stats = motion_cleanup.cleanup_rig_action(target_rig)
+
+    first_bl_frame = start + offset
+    if preserve_rest_pose and first_bl_frame > 1:
+        compat.ensure_rest_pose_anchors(target_rig, first_bl_frame)
+        if opts.use_morphs and vmd_data.morphs:
+            from . import morph_retarget
+
+            seen_ids: set[int] = {morph_retarget._obj_key(target_rig)}
+            for mesh_obj in morph_retarget.find_armature_meshes(target_rig, context):
+                sk = getattr(mesh_obj.data, "shape_keys", None)
+                if sk is not None:
+                    compat.ensure_rest_pose_anchors(sk, first_bl_frame)
+                    for binding in morph_retarget.build_shape_key_driver_map(sk).values():
+                        bkey = morph_retarget._obj_key(binding.armature)
+                        if bkey not in seen_ids:
+                            seen_ids.add(bkey)
+                            compat.ensure_rest_pose_anchors(binding.armature, first_bl_frame)
 
     if set_timeline_range and scene is not None:
-        scene.frame_start = start + offset
-        scene.frame_end = end + offset
+        if preserve_rest_pose and first_bl_frame > 1:
+            scene.frame_start = min(int(scene.frame_start), 1)
+            scene.frame_end = max(int(scene.frame_end), end + offset)
+        else:
+            scene.frame_start = first_bl_frame
+            scene.frame_end = end + offset
     if scene is not None:
         scene.frame_set(int(original_frame))
     if context is not None and hasattr(context, "view_layer"):
@@ -509,10 +626,11 @@ def apply_vmds_to_mmr(
 
     return {
         **last_stats,
+        **cleanup_stats,
         "files_merged": len(paths),
         "frames_baked": frames_baked,
         "bones_posed": last_stats.get("total", 0),
-        "frame_start": start + offset,
+        "frame_start": first_bl_frame,
         "frame_end": end + offset,
     }
 
@@ -529,6 +647,9 @@ def apply_vmd_to_mmr(
     frame_end: int | None = None,
     set_timeline_range: bool = False,
     bake_all_frames: bool = False,
+    auto_cleanup: bool = True,
+    preserve_rest_pose: bool = True,
+    replace_existing_motion: bool = True,
 ) -> dict[str, int]:
     """Parse a single .vmd motion file and import bone and facial keyframes onto Target MMR."""
     return apply_vmds_to_mmr(
@@ -543,4 +664,7 @@ def apply_vmd_to_mmr(
         frame_end=frame_end,
         set_timeline_range=set_timeline_range,
         bake_all_frames=bake_all_frames,
+        auto_cleanup=auto_cleanup,
+        preserve_rest_pose=preserve_rest_pose,
+        replace_existing_motion=replace_existing_motion,
     )

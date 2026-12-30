@@ -21,6 +21,9 @@ _AXIS_MAP = {
 
 _DATA_PATH_RE = re.compile(r'^key_blocks\[(?:"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\')\]\.value$')
 _NUM_PATTERN = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_MULTI_MAX_TERM_RE = re.compile(
+    rf"max\(\s*0(?:\.0+)?\s*,\s*(?:([A-Za-z_]\w*)\s*\*\s*([+-]?{_NUM_PATTERN})|([+-]?{_NUM_PATTERN})\s*\*\s*([A-Za-z_]\w*))\s*\)"
+)
 
 
 @dataclass(frozen=True)
@@ -90,11 +93,22 @@ def _parse_linear_expression(expression: str, var_name: str) -> tuple[float, flo
     return None
 
 
+def _obj_key(obj: Any) -> int:
+    if obj is None:
+        return 0
+    if hasattr(obj, "as_pointer"):
+        try:
+            return int(obj.as_pointer())
+        except Exception:
+            pass
+    return id(obj)
+
+
 def _is_descendant_of(obj: Any, ancestor: Any) -> bool:
     curr = getattr(obj, "parent", None)
     visited: set[int] = set()
     while curr is not None:
-        cid = id(curr)
+        cid = _obj_key(curr)
         if cid in visited:
             return False
         visited.add(cid)
@@ -143,7 +157,7 @@ def _mesh_has_driver_for_armatures(shape_keys: Any, related_ids: set[int]) -> bo
             if getattr(var, "type", None) != "TRANSFORMS":
                 continue
             for tgt in getattr(var, "targets", ()):
-                if id(getattr(tgt, "id", None)) in related_ids:
+                if _obj_key(getattr(tgt, "id", None)) in related_ids:
                     return True
     return False
 
@@ -159,7 +173,7 @@ def find_armature_meshes(arm_obj: Any, context: Any = None) -> list[Any]:
         candidates = list(getattr(bpy.data, "objects", ()))
 
     related_arms = _collect_related_armatures(arm_obj, candidates)
-    related_ids = {id(a) for a in related_arms}
+    related_ids = {_obj_key(a) for a in related_arms}
     named_targets: set[str] = set()
     for arm in related_arms:
         if hasattr(arm, "get"):
@@ -173,7 +187,7 @@ def find_armature_meshes(arm_obj: Any, context: Any = None) -> list[Any]:
     for obj in candidates:
         if getattr(obj, "type", None) != "MESH":
             continue
-        oid = id(obj)
+        oid = _obj_key(obj)
         if oid in seen:
             continue
         data = getattr(obj, "data", None)
@@ -190,7 +204,7 @@ def find_armature_meshes(arm_obj: Any, context: Any = None) -> list[Any]:
                     break
         if not bound:
             for mod in getattr(obj, "modifiers", ()):
-                if getattr(mod, "type", None) == "ARMATURE" and id(getattr(mod, "object", None)) in related_ids:
+                if getattr(mod, "type", None) == "ARMATURE" and _obj_key(getattr(mod, "object", None)) in related_ids:
                     bound = True
                     break
         if not bound:
@@ -216,17 +230,45 @@ def capture_armature_morphs(src_arm: Any, context: Any = None) -> dict[str, floa
     return morphs
 
 
-def _inspect_fcurve_binding(fcurve: Any) -> DriverBinding | None:
+def _parse_multi_max_expression(expression: str) -> dict[str, float]:
+    """Extract {var_name: c1} from nested max(0.0, var * coeff) expressions without eval."""
+    expr = (expression or "").strip()
+    if not expr or "max(" not in expr:
+        return {}
+    terms: dict[str, float] = {}
+    for m in _MULTI_MAX_TERM_RE.finditer(expr):
+        if m.group(1) is not None:
+            var_name = m.group(1)
+            coeff = float(m.group(2))
+        else:
+            var_name = m.group(4)
+            coeff = float(m.group(3))
+        if abs(coeff) >= 1e-9:
+            terms[var_name] = coeff
+    return terms
+
+
+def _binding_priority(binding: DriverBinding) -> tuple[int, str]:
+    """Rank driver target bones so keyframes land on the external board instead of on-face rigs."""
+    name = binding.bone_name
+    if name.startswith(("MorphRig_Sld_", "Fader_")):
+        return (0, name)
+    if name.startswith("MorphRig_Joy_"):
+        return (1, name)
+    if name.startswith("MorphRig_OF_"):
+        return (3, name)
+    return (2, name)
+
+
+def _inspect_fcurve_bindings(fcurve: Any) -> list[DriverBinding]:
     if getattr(fcurve, "mute", False):
-        return None
+        return []
     driver = getattr(fcurve, "driver", None)
     if driver is None:
-        return None
+        return []
 
-    target_var = None
-    target_arm = None
-    bone_name = ""
-    axis_index = None
+    transform_vars: dict[str, tuple[Any, str, int]] = {}
+    var_order: list[str] = []
 
     for var in getattr(driver, "variables", ()):
         if getattr(var, "type", None) != "TRANSFORMS":
@@ -243,14 +285,38 @@ def _inspect_fcurve_binding(fcurve: Any) -> DriverBinding | None:
         pose = getattr(arm_obj, "pose", None)
         if pose is None or pose.bones.get(bname) is None:
             continue
-        target_var = var
-        target_arm = arm_obj
-        bone_name = bname
-        axis_index = _AXIS_MAP[t_type]
-        break
+        if var.name not in transform_vars:
+            transform_vars[var.name] = (arm_obj, bname, _AXIS_MAP[t_type])
+            var_order.append(var.name)
 
-    if target_var is None or target_arm is None or axis_index is None:
-        return None
+    if not var_order:
+        return []
+
+    first_name = var_order[0]
+    first_arm, first_bone, first_axis = transform_vars[first_name]
+
+    drv_type = getattr(driver, "type", "AVERAGE")
+    expr = getattr(driver, "expression", "") if drv_type == "SCRIPTED" else ""
+    if drv_type == "SCRIPTED":
+        multi_terms = _parse_multi_max_expression(expr)
+        if multi_terms:
+            results: list[DriverBinding] = []
+            for vname in var_order:
+                coeff = multi_terms.get(vname)
+                if coeff is None or abs(coeff) < 1e-9:
+                    continue
+                arm_obj, bname, axis_idx = transform_vars[vname]
+                results.append(
+                    DriverBinding(
+                        armature=arm_obj,
+                        bone_name=bname,
+                        axis_index=axis_idx,
+                        c0=0.0,
+                        c1=coeff,
+                    )
+                )
+            if results:
+                return results
 
     c0: float | None = None
     c1: float | None = None
@@ -263,46 +329,75 @@ def _inspect_fcurve_binding(fcurve: Any) -> DriverBinding | None:
                 c1 = float(mod.coefficients[1])
                 break
 
-    if c1 is None:
-        drv_type = getattr(driver, "type", "AVERAGE")
-        if drv_type == "SCRIPTED":
-            parsed = _parse_linear_expression(getattr(driver, "expression", ""), target_var.name)
-            if parsed is None:
-                return None
-            c0, c1 = parsed
-        elif drv_type in ("AVERAGE", "SUM", "MIN", "MAX"):
-            c0, c1 = 0.0, 1.0
-        else:
-            return None
+    if c1 is not None:
+        if c0 is None or abs(c1) < 1e-9:
+            return []
+        return [
+            DriverBinding(
+                armature=first_arm,
+                bone_name=first_bone,
+                axis_index=first_axis,
+                c0=c0,
+                c1=c1,
+            )
+        ]
+
+    if drv_type == "SCRIPTED":
+        parsed = _parse_linear_expression(expr, first_name)
+        if parsed is None:
+            return []
+        c0, c1 = parsed
+    elif drv_type in ("AVERAGE", "SUM", "MIN", "MAX"):
+        c0, c1 = 0.0, 1.0
+    else:
+        return []
 
     if c0 is None or abs(c1) < 1e-9:
+        return []
+
+    return [
+        DriverBinding(
+            armature=first_arm,
+            bone_name=first_bone,
+            axis_index=first_axis,
+            c0=c0,
+            c1=c1,
+        )
+    ]
+
+
+def _inspect_fcurve_binding(fcurve: Any) -> DriverBinding | None:
+    bindings = _inspect_fcurve_bindings(fcurve)
+    if not bindings:
         return None
-
-    return DriverBinding(
-        armature=target_arm,
-        bone_name=bone_name,
-        axis_index=axis_index,
-        c0=c0,
-        c1=c1,
-    )
+    return min(bindings, key=_binding_priority)
 
 
-def build_shape_key_driver_map(shape_keys: Any) -> dict[str, DriverBinding]:
-    """Map shape key names to their active armature bone driver bindings."""
-    bindings: dict[str, DriverBinding] = {}
+def build_shape_key_driver_lists(shape_keys: Any) -> dict[str, list[DriverBinding]]:
+    """Map shape key names to all active armature bone driver bindings."""
+    result: dict[str, list[DriverBinding]] = {}
     anim_data = getattr(shape_keys, "animation_data", None)
     drivers = getattr(anim_data, "drivers", None) if anim_data is not None else None
     if not drivers:
-        return bindings
+        return result
 
     for fcurve in drivers:
         kb_name = _extract_key_block_name(getattr(fcurve, "data_path", ""))
         if not kb_name:
             continue
-        binding = _inspect_fcurve_binding(fcurve)
-        if binding is not None:
-            bindings[kb_name] = binding
-    return bindings
+        bindings = _inspect_fcurve_bindings(fcurve)
+        if bindings:
+            result[kb_name] = bindings
+    return result
+
+
+def build_shape_key_driver_map(shape_keys: Any) -> dict[str, DriverBinding]:
+    """Map shape key names to their authoritative armature bone driver binding."""
+    return {
+        kb_name: min(bindings, key=_binding_priority)
+        for kb_name, bindings in build_shape_key_driver_lists(shape_keys).items()
+        if bindings
+    }
 
 
 def _clamp_to_bone_limits(pose_bone: Any, axis_index: int, value: float) -> float:
@@ -378,7 +473,7 @@ def apply_morphs_to_target(
             binding = driver_map.get(kb.name)
             if binding is not None:
                 coord = (weight - binding.c0) / binding.c1
-                arm_id = id(binding.armature)
+                arm_id = _obj_key(binding.armature)
                 arm_by_id[arm_id] = binding.armature
                 key = (arm_id, binding.bone_name, binding.axis_index)
                 axis_contributions.setdefault(key, []).append((binding, coord))
@@ -504,7 +599,7 @@ def apply_vmd_morph_tracks_sparse(
             frames = [int(k.frame) for k in keys]
             binding = driver_map.get(kb.name)
             if binding is not None:
-                arm_id = id(binding.armature)
+                arm_id = _obj_key(binding.armature)
                 dedup_key = (arm_id, binding.bone_name, binding.axis_index, kb.name)
                 if dedup_key in seen_driven_keys:
                     continue
@@ -528,8 +623,10 @@ def apply_vmd_morph_tracks_sparse(
         if not bone_vmd_frames:
             bone_vmd_frames = [frame_start]
 
-        compat.ensure_action_and_slot(arm_obj)
-        inserted_bl_frames: set[float] = set()
+        escaped = bone_name.replace("\\", "\\\\").replace('"', '\\"')
+        loc_dp = f'pose.bones["{escaped}"].location'
+        base_loc = [float(pbone.location[0]), float(pbone.location[1]), float(pbone.location[2])]
+        channel_samples: dict[tuple[str, int, str], list[tuple[float, float]]] = {}
 
         for vmd_frame in bone_vmd_frames:
             by_axis: dict[int, list[tuple[DriverBinding, float]]] = {}
@@ -540,6 +637,7 @@ def apply_vmd_morph_tracks_sparse(
                 coord = (weight - binding.c0) / binding.c1
                 by_axis.setdefault(binding.axis_index, []).append((binding, coord))
 
+            cur_loc = list(base_loc)
             for axis_index, items in by_axis.items():
                 pos_coords = [c for b, c in items if b.c1 > 0.0]
                 neg_coords = [c for b, c in items if b.c1 < 0.0]
@@ -549,17 +647,20 @@ def apply_vmd_morph_tracks_sparse(
                     combined = max(pos_coords)
                 else:
                     combined = min(neg_coords)
-                pbone.location[axis_index] = _clamp_to_bone_limits(pbone, axis_index, combined)
+                cur_loc[axis_index] = _clamp_to_bone_limits(pbone, axis_index, combined)
 
             bl_frame = float(vmd_frame + frame_offset)
-            pbone.keyframe_insert(data_path="location", frame=bl_frame, group=pbone.name)
-            inserted_bl_frames.add(bl_frame)
+            for axis_index in range(3):
+                channel_samples.setdefault((loc_dp, axis_index, pbone.name), []).append(
+                    (bl_frame, cur_loc[axis_index])
+                )
+            pbone.location = tuple(cur_loc)
             stats["morph_keyframes"] += 1
 
-        escaped = bone_name.replace("\\", "\\\\").replace('"', '\\"')
-        _set_linear_interpolation(arm_obj, {f'pose.bones["{escaped}"].location'}, inserted_bl_frames)
+        compat.bulk_write_fcurves(arm_obj, channel_samples, interpolation="LINEAR")
         stats["morph_bones"] += 1
 
+    direct_by_sk: dict[int, tuple[Any, dict[tuple[str, int, str], list[tuple[float, float]]]]] = {}
     for shape_keys, kb, keys, frames in direct_tracks:
         track_frames = [f for f in frames if frame_start <= f <= frame_end]
         if not track_frames:
@@ -567,17 +668,20 @@ def apply_vmd_morph_tracks_sparse(
 
         lo = float(getattr(kb, "slider_min", 0.0))
         hi = float(getattr(kb, "slider_max", 1.0))
-        inserted_bl_frames = set()
+        escaped = kb.name.replace("\\", "\\\\").replace('"', '\\"')
+        sk_dp = f'key_blocks["{escaped}"].value'
+        sk_key = _obj_key(shape_keys)
+        bucket = direct_by_sk.setdefault(sk_key, (shape_keys, {}))[1]
+        chan_samples = bucket.setdefault((sk_dp, 0, ""), [])
 
         for vmd_frame in track_frames:
             weight = max(lo, min(hi, _sample_key_weight(keys, frames, vmd_frame)))
             kb.value = weight
             bl_frame = float(vmd_frame + frame_offset)
-            compat.insert_shape_key_keyframe(kb, frame=bl_frame)
-            inserted_bl_frames.add(bl_frame)
+            chan_samples.append((bl_frame, weight))
             stats["morph_keyframes"] += 1
 
-        escaped = kb.name.replace("\\", "\\\\").replace('"', '\\"')
-        _set_linear_interpolation(shape_keys, {f'key_blocks["{escaped}"].value'}, inserted_bl_frames)
+    for shape_keys, samples in direct_by_sk.values():
+        compat.bulk_write_fcurves(shape_keys, samples, interpolation="LINEAR")
 
     return stats

@@ -10,7 +10,7 @@ from . import compat, ui_panel
 bl_info = {
     "name": "PoseSnap",
     "author": "RyuuRead",
-    "version": (0, 1, 0),
+    "version": (0, 1, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > PoseSnap / MMR",
     "description": "MMD (.vpd/.vmd) pose and animation retargeter to MikuMikuRig IK/FK controllers",
@@ -168,6 +168,18 @@ class PoseSnapSettings(bpy.types.PropertyGroup):
     auto_cleanup_vmd: bpy.props.BoolProperty(
         name="Automatic Cleanup on VMD Import",
         description="Automatically fix quaternion or Euler flips, IK pole spikes, Bezier overshoot, and redundant keyframes after VMD import",
+        default=True,
+    )
+    import_frame: bpy.props.IntProperty(
+        name="Import Frame",
+        description="Target frame where imported .vpd pose or .vmd motion starts",
+        default=1,
+        min=0,
+        max=100000,
+    )
+    preserve_rest_pose: bpy.props.BoolProperty(
+        name="Keep Rest Pose (0-1)",
+        description="Anchor rest pose at frames 0-1 before Import Frame so earlier frames are not overridden",
         default=True,
     )
     last_status: bpy.props.StringProperty(
