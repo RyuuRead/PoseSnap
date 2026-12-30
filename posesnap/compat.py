@@ -17,10 +17,13 @@ def _is_layered_action_version() -> bool:
 
 
 def _find_matching_object_slot(action: Any, obj_name: str) -> Any:
-    for slot in getattr(action, "slots", ()):
+    slots = list(getattr(action, "slots", ()))
+    for slot in slots:
         if getattr(slot, "target_id_type", None) == "OBJECT":
             if getattr(slot, "name_display", None) == obj_name:
                 return slot
+    if len(slots) == 1 and getattr(slots[0], "target_id_type", None) in ("OBJECT", "UNSPECIFIED"):
+        return slots[0]
     return None
 
 
@@ -39,7 +42,7 @@ def ensure_action_and_slot(
         action = bpy.data.actions.new(name=name)
         anim_data.action = action
 
-    if not _is_layered_action_version():
+    if not hasattr(anim_data, "action_slot") or not hasattr(action, "slots"):
         return action, None
 
     slot = anim_data.action_slot
@@ -232,6 +235,27 @@ def bulk_write_fcurves(
 
         fc.update()
         written_curves += 1
+
+    # In Blender 4.4/4.5, creating F-Curves via action.fcurves.new() may auto-create a
+    # 'Legacy Slot' without binding anim_data.action_slot. Ensure the slot is bound so
+    # frame_set(), Timeline, and Graph Editor immediately evaluate all written curves.
+    anim_data = getattr(id_block, "animation_data", None)
+    if (
+        anim_data is not None
+        and hasattr(anim_data, "action_slot")
+        and anim_data.action_slot is None
+        and hasattr(action, "slots")
+        and len(action.slots) > 0
+    ):
+        want_type = "KEY" if hasattr(id_block, "key_blocks") else "OBJECT"
+        bound = None
+        for candidate in action.slots:
+            if getattr(candidate, "target_id_type", None) == want_type:
+                bound = candidate
+                break
+        if bound is None:
+            bound = action.slots[0]
+        anim_data.action_slot = bound
 
     return written_curves
 

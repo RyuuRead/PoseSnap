@@ -2150,6 +2150,23 @@ class TestPerfAndAccuracyRegressions(unittest.TestCase):
         self.assertEqual(coords, [(1.0, 0.0), (5.0, 0.25), (10.0, 0.5)])
         self.assertTrue(all(kp.interpolation == "BEZIER" and kp.handle_left_type == "AUTO_CLAMPED" for kp in fc.keyframe_points))
 
+    def test_bulk_write_fcurves_binds_action_slot_on_fresh_rig(self):
+        from posesnap import compat
+
+        # Brand-new rig with NO prior keyframe_insert() must bind action_slot and evaluate cleanly.
+        self.assertIsNone(getattr(self.rig, "animation_data", None))
+        samples = {
+            ('pose.bones["torso"].location', 0, "torso"): [(1.0, 0.0), (10.0, 0.5)],
+        }
+        compat.bulk_write_fcurves(self.rig, samples, interpolation="BEZIER", handle_type="AUTO_CLAMPED")
+        anim_data = self.rig.animation_data
+        self.assertIsNotNone(anim_data)
+        if hasattr(anim_data, "action_slot"):
+            self.assertIsNotNone(anim_data.action_slot)
+        bpy.context.scene.frame_set(10)
+        bpy.context.view_layer.update()
+        self.assertAlmostEqual(float(self.rig.pose.bones["torso"].location.x), 0.5, places=4)
+
     def test_embedded_morphrig_bones_preserved_across_body_vmd_and_cleanup(self):
         from posesnap import compat, motion_cleanup, vmd_parser
 
