@@ -24,6 +24,12 @@ _NUM_PATTERN = r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 _MULTI_MAX_TERM_RE = re.compile(
     rf"max\(\s*0(?:\.0+)?\s*,\s*(?:([A-Za-z_]\w*)\s*\*\s*([+-]?{_NUM_PATTERN})|([+-]?{_NUM_PATTERN})\s*\*\s*([A-Za-z_]\w*))\s*\)"
 )
+_FACTORED_GROUP_RE = re.compile(
+    rf"([+-]?{_NUM_PATTERN})\s*\*\s*(?:max|min)\(\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*\)"
+)
+_FACTORED_SINGLE_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?:([+-]?{_NUM_PATTERN})\s*\*\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\*\s*([+-]?{_NUM_PATTERN}))(?![A-Za-z0-9_])"
+)
 
 
 @dataclass(frozen=True)
@@ -231,7 +237,7 @@ def capture_armature_morphs(src_arm: Any, context: Any = None) -> dict[str, floa
 
 
 def _parse_multi_max_expression(expression: str) -> dict[str, float]:
-    """Extract {var_name: c1} from nested max(0.0, var * coeff) expressions without eval."""
+    """Extract {var_name: c1} from nested or factored max(0, ...) expressions without eval."""
     expr = (expression or "").strip()
     if not expr or "max(" not in expr:
         return {}
@@ -245,6 +251,28 @@ def _parse_multi_max_expression(expression: str) -> dict[str, float]:
             coeff = float(m.group(3))
         if abs(coeff) >= 1e-9:
             terms[var_name] = coeff
+    if terms:
+        return terms
+
+    # Factored variadic format: max(0, k*v0, k*max(v1,v2,...), -k*min(v3,v4,...))
+    masked = expr
+    for m in _FACTORED_GROUP_RE.finditer(expr):
+        coeff = float(m.group(1))
+        if abs(coeff) >= 1e-9:
+            for raw_var in m.group(2).split(","):
+                vname = raw_var.strip()
+                if vname:
+                    terms[vname] = coeff
+        masked = masked.replace(m.group(0), " ")
+    for m in _FACTORED_SINGLE_RE.finditer(masked):
+        if m.group(1) is not None:
+            coeff = float(m.group(1))
+            vname = m.group(2)
+        else:
+            vname = m.group(3)
+            coeff = float(m.group(4))
+        if abs(coeff) >= 1e-9 and vname not in terms:
+            terms[vname] = coeff
     return terms
 
 
@@ -255,6 +283,8 @@ def _binding_priority(binding: DriverBinding) -> tuple[int, str]:
         return (0, name)
     if name.startswith("MorphRig_Joy_"):
         return (1, name)
+    if name.startswith("MorphRig_OF_Preset_"):
+        return (4, name)
     if name.startswith("MorphRig_OF_"):
         return (3, name)
     return (2, name)

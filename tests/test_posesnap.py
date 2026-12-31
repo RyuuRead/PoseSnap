@@ -1243,6 +1243,83 @@ class TestMorphRigIntegration(unittest.TestCase):
         bpy.context.view_layer.update()
         self.assertAlmostEqual(kb_blink.value, 0.80, places=3)
 
+    def test_factored_max_driver_and_preset_exclusion(self):
+        # Verify PoseSnap parses MorphRig's factored variadic max(0, k*v, k*max(...), -k*min(...))
+        # expressions and never keyframes MorphRig_OF_Preset_* bones.
+        from posesnap import morph_retarget
+
+        bpy.ops.object.select_all(action="DESELECT")
+        self.rig.select_set(True)
+        bpy.context.view_layer.objects.active = self.rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        for bname in ("MorphRig_OF_Preset_1", "MorphRig_OF_Preset_2", "MorphRig_Sld_Extra_01_Happy", "MorphRig_OF_Brow_Mid_R"):
+            if bname not in self.rig.data.edit_bones:
+                eb = self.rig.data.edit_bones.new(bname)
+                eb.head = (0.0, 0.0, 1.0)
+                eb.tail = (0.0, 0.0, 1.1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        sk = self.face_mesh.data.shape_keys
+        kb_happy = self.face_mesh.shape_key_add(name="にこり", from_mix=False)
+        kb_happy.value = 0.0
+        fc = kb_happy.driver_add("value")
+        drv = fc.driver
+        drv.type = "SCRIPTED"
+        drv.use_self = False
+        for vname, bname, ttype in (
+            ("v0", "MorphRig_Sld_Extra_01_Happy", "LOC_X"),
+            ("v1", "MorphRig_OF_Brow_Mid_R", "LOC_Y"),
+            ("v2", "MorphRig_OF_Preset_1", "LOC_Y"),
+            ("v3", "MorphRig_OF_Preset_2", "LOC_Y"),
+        ):
+            var = drv.variables.new()
+            var.name = vname
+            var.type = "TRANSFORMS"
+            var.targets[0].id = self.rig
+            var.targets[0].bone_target = bname
+            var.targets[0].transform_type = ttype
+            var.targets[0].transform_space = "LOCAL_SPACE"
+        drv.expression = "max(0,22.73*v0,65.36*max(v1,v2,v3))"
+        fc.update()
+        self.assertTrue(drv.is_simple_expression)
+
+        dlists = morph_retarget.build_shape_key_driver_lists(sk)
+        self.assertEqual(len(dlists["にこり"]), 4)
+        dmap = morph_retarget.build_shape_key_driver_map(sk)
+        self.assertEqual(dmap["にこり"].bone_name, "MorphRig_Sld_Extra_01_Happy")
+
+        # Even if ONLY on-face + preset bones exist, Preset must lose to regular OF bone.
+        self.assertGreater(
+            morph_retarget._binding_priority(
+                morph_retarget.DriverBinding(self.rig, "MorphRig_OF_Preset_1", 1, 0.0, 65.36)
+            ),
+            morph_retarget._binding_priority(
+                morph_retarget.DriverBinding(self.rig, "MorphRig_OF_Brow_Mid_R", 1, 0.0, 65.36)
+            ),
+        )
+
+        # Negative factored min() group parsing check
+        neg_terms = morph_retarget._parse_multi_max_expression("max(0,-29.41*v0,-65.36*min(v1,v2))")
+        self.assertAlmostEqual(neg_terms["v0"], -29.41, places=3)
+        self.assertAlmostEqual(neg_terms["v1"], -65.36, places=3)
+        self.assertAlmostEqual(neg_terms["v2"], -65.36, places=3)
+
+        stats = morph_retarget.apply_morphs_to_target(
+            bpy.context,
+            self.rig,
+            {"にこり": 0.5},
+            insert_keyframes=True,
+            frame=7,
+            meshes=[self.face_mesh],
+        )
+        self.assertEqual(stats["morphs_driven"], 1)
+        fcurves = compat.get_action_fcurves(self.rig.animation_data.action, self.rig.animation_data.action_slot)
+        keyed_paths = {fc.data_path for fc in fcurves}
+        self.assertIn('pose.bones["MorphRig_Sld_Extra_01_Happy"].location', keyed_paths)
+        self.assertNotIn('pose.bones["MorphRig_OF_Preset_1"].location', keyed_paths)
+        self.assertNotIn('pose.bones["MorphRig_OF_Preset_2"].location', keyed_paths)
+        self.assertNotIn('pose.bones["MorphRig_OF_Brow_Mid_R"].location', keyed_paths)
+
 
 class TestVmdImport(unittest.TestCase):
     def setUp(self):
